@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
-import { p256 } from "@noble/curves/nist.js";
+import { x25519 } from "@noble/curves/ed25519.js";
 
+/** X25519 private keys, public keys and agreement outputs are all 32 bytes. */
+export const X25519_KEY_BYTES = 32;
+
+/**
+ * Per-payment X25519 keypair. The raw 32-byte public key (RFC 7748
+ * u-coordinate, no prefix) goes in the deeplink `key=`; the Polkadot App
+ * rejects any other shape since PR #973.
+ */
 export interface PaymentKeypair {
   readonly privateKey: Uint8Array;
-  readonly publicKeyCompressed: Uint8Array;
+  readonly publicKey: Uint8Array;
 }
 
 export function generatePaymentKeypair(): PaymentKeypair {
-  const privateKey = p256.utils.randomSecretKey();
-  const publicKeyCompressed = p256.getPublicKey(privateKey, true);
-  return { privateKey, publicKeyCompressed };
+  const { secretKey, publicKey } = x25519.keygen();
+  return { privateKey: secretKey, publicKey };
 }

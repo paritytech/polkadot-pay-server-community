@@ -122,11 +122,11 @@ export class PaymentsService {
     const now = Date.now();
     const id = paymentId();
     const keypair = generatePaymentKeypair();
-    const deeplink = buildPaymentProcessorDeeplink({ id, amount: normalized.amount, publicKeyCompressed: keypair.publicKeyCompressed, name: normalized.display_name ?? merchant.name });
+    const deeplink = buildPaymentProcessorDeeplink({ id, amount: normalized.amount, publicKey: keypair.publicKey, name: normalized.display_name ?? merchant.name });
     const row: PaymentRecord = { id, merchant_id: merchant.id, status: "pending", amount: normalized.amount, currency: normalized.currency,
       description: normalized.description, reference: normalized.reference, metadata: normalized.metadata, display_name: normalized.display_name,
       idempotency_key: idempotencyKey ?? null, topic_hex: topicHex(id), deeplink, privkey_enc: seal(keypair.privateKey),
-      pubkey_hex: bytesToHex(keypair.publicKeyCompressed), coins_enc: null, coin_count: null, paid_amount: null,
+      pubkey_hex: bytesToHex(keypair.publicKey), coins_enc: null, coin_count: null, paid_amount: null,
       payer_timestamp_ms: null, anomaly: null,
       claim_tx_hash: null, claim_included_coins: {}, claim_submitted_txs: {}, claim_attempts: 0, claim_last_error: null, settling_since: null, claimed_at: null,
       created_at: now, expires_at: now + normalized.expires_in * 1000, received_at: null, completed_at: null, canceled_at: null };
