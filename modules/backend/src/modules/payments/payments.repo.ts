@@ -272,13 +272,52 @@ export async function leasePaymentForSettlement(
   return { leased: leased !== null, firstLease: leased?.previous_status === "received" };
 }
 
-export async function markPaymentClaimed(db: Database, paymentId: string, claimTxHash: string | null, now: number): Promise<boolean> {
-  const result = await db.execute(
-    `UPDATE payments SET status = 'settled', claim_tx_hash = COALESCE(claim_tx_hash, $2),
-       claimed_at = COALESCE(claimed_at, $3), claim_last_error = NULL, settling_since = NULL, completed_at = $3
-     WHERE id = $1 AND status IN ('settling','confirming') AND coin_count IS NOT NULL
-       AND (SELECT count(*) FROM jsonb_object_keys(claim_included_coins)) = coin_count`,
+/**
+ * Ends a claim attempt once every coin's claim is in a best block: the payment
+ * stays `confirming` (chat's `claimed`) with its lease released, waiting for
+ * `markPaymentSettled` to see the claims finalized. Returns the status it came
+ * from, or null when the coin gate is incomplete or the row moved on.
+ */
+export async function parkConfirmingPayment(
+  db: Database,
+  paymentId: string,
+  claimTxHash: string | null,
+  now: number,
+): Promise<"settling" | "confirming" | null> {
+  const parked = await db.queryOne<{ previous_status: "settling" | "confirming" }>(
+    `WITH candidate AS (
+       SELECT id, status FROM payments
+       WHERE id = $1 AND status IN ('settling','confirming') AND coin_count IS NOT NULL
+         AND (SELECT count(*) FROM jsonb_object_keys(claim_included_coins)) = coin_count
+       FOR UPDATE
+     )
+     UPDATE payments AS payment SET status = 'confirming', claim_tx_hash = COALESCE(payment.claim_tx_hash, $2),
+       claimed_at = COALESCE(payment.claimed_at, $3), claim_last_error = NULL, settling_since = NULL
+     FROM candidate
+     WHERE payment.id = candidate.id
+     RETURNING candidate.status AS previous_status`,
     [paymentId, claimTxHash, now],
+  );
+  return parked?.previous_status ?? null;
+}
+
+/** Confirming payments whose claim attempt has ended and that now wait only for finality. */
+export async function listPaymentsAwaitingFinality(db: Database, limit: number): Promise<PaymentRecord[]> {
+  return db.query<PaymentRecord>(
+    `SELECT ${paymentColumns} FROM payments
+     WHERE status = 'confirming' AND settling_since IS NULL
+     ORDER BY claimed_at ASC NULLS FIRST, id ASC
+     LIMIT $1`,
+    [limit],
+  );
+}
+
+/** Final state (chat's `claimedFinalized`): every claim is in a finalized block. Never reopened. */
+export async function markPaymentSettled(db: Database, paymentId: string, now: number): Promise<boolean> {
+  const result = await db.execute(
+    `UPDATE payments SET status = 'settled', completed_at = $2
+     WHERE id = $1 AND status = 'confirming' AND settling_since IS NULL`,
+    [paymentId, now],
   );
   return result.count === 1;
 }

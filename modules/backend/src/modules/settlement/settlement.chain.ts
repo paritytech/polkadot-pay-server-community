@@ -95,6 +95,15 @@ export type CoinTransferHooks = {
 
 export type CoinDisposition = "source" | "purse" | "missing";
 
+/**
+ * Where a claimed coin stands against finality — the evidence chat transfers use:
+ * `finalized` (at the finalized head the coin is gone from its source account and
+ * held by our purse), `pending` (our purse holds it at the best head; finality has
+ * not caught up), or `reverted` (the best head no longer shows our purse holding
+ * it — the claim was dropped and must be replayed).
+ */
+export type CoinFinality = "finalized" | "pending" | "reverted";
+
 export interface SettlementChain {
   readonly destinationAddress: string;
   /** The on-chain account a coin secret controls — the `Coinage.CoinsByOwner` key. */
@@ -108,6 +117,8 @@ export interface SettlementChain {
    * consumed by a third party; unrecoverable).
    */
   coinDisposition(coinSecret: Uint8Array): Promise<CoinDisposition>;
+  /** Whether this coin's claim into its purse is final; see `CoinFinality`. */
+  coinFinality(coinSecret: Uint8Array): Promise<CoinFinality>;
   /**
    * Claims the coin into a settlement-controlled purse account via
    * `Coinage.transfer` under an AsCoin origin — the RFC-0006 top-up: it moves
@@ -118,10 +129,11 @@ export interface SettlementChain {
    *
    * Resolves at **inclusion**, not finalization. GRANDPA on the People chain
    * trails the best block by ~12 blocks (minutes, when block production
-   * stalls), and blocking on it stalled the merchant-visible lifecycle for
-   * ~4 minutes per payment while outliving the settlement job lock. Inclusion
-   * is the honest signal: the coin is ours in either outcome, so a reorg only
-   * means the sweep must be replayed — which `onDropped` reports.
+   * stalls), and blocking on it stalled the claim job while outliving its
+   * lock. The claim attempt ends at inclusion (`confirming`); the settlement
+   * worker then polls `coinFinality` and settles once every claim is final.
+   * A reorg before that only means the claim must be replayed — which
+   * `onDropped` and a `reverted` finality reading report.
    *
    * If inclusion never arrives within `options.inclusionTimeoutMs`, the
    * subscription is released and the coin is reconciled: only this service
@@ -165,14 +177,14 @@ export function createSettlementChain(options: {
   };
   const api = () => connection().getUnsafeApi();
 
-  const coinExists = async (coinAddress: string): Promise<boolean> => {
+  const coinExists = async (coinAddress: string, at: "best" | "finalized" = "best"): Promise<boolean> => {
     try {
-      const existing = await api().query.Coinage.CoinsByOwner.getValue(coinAddress, { at: "best" });
+      const existing = await api().query.Coinage.CoinsByOwner.getValue(coinAddress, { at });
       const present = existing !== undefined;
-      log.debug({ event: "settlement_coin_presence_checked", coinAddress, present });
+      log.debug({ event: "settlement_coin_presence_checked", coinAddress, at, present });
       return present;
     } catch (err) {
-      log.error({ event: "settlement_coin_presence_check_failed", coinAddress, err });
+      log.error({ event: "settlement_coin_presence_check_failed", coinAddress, at, err });
       throw err;
     }
   };
@@ -198,6 +210,18 @@ export function createSettlementChain(options: {
       if (await coinExists(ss58Address(coinPublicKey))) return "source";
       if (await coinExists(purseAccountFor(coinPublicKey))) return "purse";
       return "missing";
+    },
+
+    async coinFinality(coinSecret) {
+      const coinPublicKey = sr25519.getPublicKey(coinSecretToEd25519Bytes(coinSecret));
+      const source = ss58Address(coinPublicKey);
+      const purse = purseAccountFor(coinPublicKey);
+      const [sourceFinalized, purseFinalized] = await Promise.all([
+        coinExists(source, "finalized"),
+        coinExists(purse, "finalized"),
+      ]);
+      if (purseFinalized && !sourceFinalized) return "finalized";
+      return (await coinExists(purse, "best")) ? "pending" : "reverted";
     },
 
     async transferCoin(coinSecret, hooks) {

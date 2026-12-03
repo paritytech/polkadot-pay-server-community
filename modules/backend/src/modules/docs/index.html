@@ -766,11 +766,11 @@ app.listen(3000);</code></pre>
                   </tr>
                   <tr>
                     <td><code>payment.confirming</code></td>
-                    <td>Every coin transfer for the payment is in a block; funds are not final until payment.settled.</td>
+                    <td>Every coin claim for the payment is in a block, but a fork can still undo it (the payment then returns to payment.settling); funds are not final until payment.settled.</td>
                   </tr>
                   <tr>
                     <td><code>payment.settled</code></td>
-                    <td>Mark funds fully received; settlement.claim_tx_hashes is on the payment object.</td>
+                    <td>Every coin claim is in a finalized block; this is final and never reopens. Mark funds fully received; settlement.claim_tx_hashes is on the payment object.</td>
                   </tr>
                   <tr>
                     <td><code>payment.failed</code></td>
