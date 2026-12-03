@@ -5,6 +5,7 @@ import type { Observable } from "rxjs";
 import { Subject } from "rxjs";
 
 import { COIN_SECRET_BYTES } from "../src/modules/payments/v1/wire/codec.ts";
+import { blake2_256 } from "../src/modules/settlement/coinage/scale.ts";
 
 type WatchEvent =
   | { type: "signed"; txHash: string }
@@ -12,19 +13,14 @@ type WatchEvent =
   | { type: "txBestBlocksState"; found: true; ok: boolean; txHash: string; dispatchError?: unknown }
   | { type: "finalized"; ok: boolean; txHash: string; dispatchError?: unknown };
 
-interface Signer {
-  sign: (input: Uint8Array) => Uint8Array;
-}
-
 interface CoinageTx {
   getEncodedData: () => Promise<{ asBytes: () => Uint8Array } | Uint8Array>;
-  sign: (signer: Signer, options: unknown) => Promise<unknown>;
-  signSubmitAndWatch: (signer: Signer, options: unknown) => Observable<WatchEvent>;
 }
 
 interface CoinageApi {
   query: { Coinage: { CoinsByOwner: { getValue: (address: string, options?: unknown) => Promise<unknown> } } };
   tx: { Coinage: { transfer: (args: { to: string }) => CoinageTx } };
+  constants: { System: { Version: () => Promise<{ spec_version: number; transaction_version: number }> } };
 }
 
 interface Fakes {
@@ -35,7 +31,7 @@ interface Fakes {
   awaitSubject: () => Promise<Subject<WatchEvent>>;
 }
 
-const FAKE_PAYLOAD = new Uint8Array([0xaa, 0xbb]);
+const FAKE_EXTRINSIC = new Uint8Array([0xaa, 0xbb]);
 
 function installFakes(): Fakes {
   let coinExistsResponse: unknown = undefined;
@@ -62,24 +58,30 @@ function installFakes(): Fakes {
             async getEncodedData(): Promise<{ asBytes: () => Uint8Array }> {
               return { asBytes: () => new Uint8Array([0x42]) };
             },
-            async sign(signer: Signer): Promise<unknown> {
-              signer.sign(FAKE_PAYLOAD);
-              return undefined;
-            },
-            signSubmitAndWatch(): Observable<WatchEvent> {
-              const subject = new Subject<WatchEvent>();
-              subjectResolver?.(subject);
-              return subject.asObservable();
-            },
           };
         },
       },
     },
+    constants: { System: { Version: async () => ({ spec_version: 1, transaction_version: 1 }) } },
   };
 
   const fakeClient = {
     getUnsafeApi(): CoinageApi {
       return fakeApi;
+    },
+    async getFinalizedBlock() {
+      return { hash: "0x00" };
+    },
+    async getChainSpecData() {
+      return { genesisHash: "0x00" };
+    },
+    async getMetadata() {
+      return new Uint8Array();
+    },
+    submitAndWatch(): Observable<WatchEvent> {
+      const subject = new Subject<WatchEvent>();
+      subjectResolver?.(subject);
+      return subject.asObservable();
     },
     destroy(): void {},
   };
@@ -89,14 +91,12 @@ function installFakes(): Fakes {
     Enum: (name: string) => ({ kind: name }),
   }));
 
-  mock.module("polkadot-api/signer", () => ({
-    getPolkadotSigner: (_publicKey: unknown, _alg: string, sign: (input: Uint8Array) => Uint8Array): Signer => ({
-      sign: (input: Uint8Array): Uint8Array => sign(input),
-    }),
-  }));
-
   mock.module("polkadot-api/ws", () => ({
     getWsProvider: () => ({ url: "ws://fake" }),
+  }));
+
+  mock.module("../src/modules/settlement/coinage/general-tx.ts", () => ({
+    buildGeneralTransaction: () => FAKE_EXTRINSIC,
   }));
 
   return {
@@ -215,7 +215,7 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
     await chain.close();
   });
 
-  it("surfaces the signed hash before inclusion and keeps watching through finalization", async () => {
+  it("surfaces the extrinsic hash before inclusion and keeps watching through finalization", async () => {
     const inclusionGate = Promise.withResolvers<void>();
     const onSubmitted = mock((_txHash: string): void => {});
     const onFinalized = mock((_txHash: string): void => {});
@@ -225,9 +225,8 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
       onFinalized,
     });
 
-    subject.next({ type: "signed", txHash: INCLUDED_TX_HASH });
     await Promise.resolve();
-    expect(onSubmitted).toHaveBeenCalledWith(INCLUDED_TX_HASH);
+    expect(onSubmitted).toHaveBeenCalledWith("0x" + Buffer.from(blake2_256(FAKE_EXTRINSIC)).toString("hex"));
 
     let resolved = false;
     void result.then(() => {
@@ -253,7 +252,6 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
   it("reports a transfer dropped from the best chain after inclusion", async () => {
     const onDropped = mock((_txHash: string, _reason: string): void => {});
     const { result, subject } = await startTransfer({ onDropped });
-    subject.next({ type: "signed", txHash: INCLUDED_TX_HASH });
     subject.next({
       type: "txBestBlocksState",
       found: true,
@@ -286,7 +284,6 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
       onIncluded: () => inclusionGate.promise,
     });
 
-    subject.next({ type: "signed", txHash: INCLUDED_TX_HASH });
     subject.next({
       type: "txBestBlocksState",
       found: true,

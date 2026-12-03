@@ -2,16 +2,15 @@
 // @paritytech
 import { Enum, createClient } from "polkadot-api";
 import type { PolkadotClient } from "polkadot-api";
-import { getPolkadotSigner } from "polkadot-api/signer";
 import { getWsProvider } from "polkadot-api/ws";
 import { sr25519CreateDerive } from "@polkadot-labs/hdkd";
 import { entropyToMiniSecret, mnemonicToEntropy, sr25519, ss58Address } from "@polkadot-labs/hdkd-helpers";
 import { bytesToNumberLE, numberToBytesLE } from "@noble/curves/utils.js";
-import { ed25519 } from "@noble/curves/ed25519.js";
-import type { Subscription } from "rxjs";
+import { concat, of, type Subscription } from "rxjs";
 
 import { logger } from "../../lib/logger";
-import { blake2_256, inheritedImplication } from "./coinage/scale";
+import { buildGeneralTransaction } from "./coinage/general-tx";
+import { blake2_256 } from "./coinage/scale";
 import { deriveSettlementAddress } from "./settlement.mnemonic";
 
 const log = logger.child({ component: "settlement_chain" });
@@ -27,57 +26,19 @@ async function encodedCallBytes(tx: {
   throw new Error("unexpected encoded call shape");
 }
 
-/**
- * A mortal era would anchor `CheckEra`'s implicit to a fresh block hash between
- * the payload-capturing pass and submission, invalidating the authorization
- * signature. Immortal pins it to genesis; replay is not a concern because the
- * transfer consumes the coin.
- */
-const IMMORTAL = { mortal: false } as const;
-
-/**
- * FRAME `ImplicationParts` for the extension at pipeline position 0, which
- * encodes as `base ++ explicit ++ implicit` where `base` is
- * `TxBaseImplication((extension_version, call))`. `signingPayload` is the
- * classic payload polkadot-api signs (`call ++ every explicit ++ every
- * implicit`), so dropping the byte at `callBytes.length` removes this
- * extension's own explicit and leaves the following extensions' data — taking
- * spec version, transaction version, genesis, era and tip straight from
- * polkadot-api instead of reproducing them.
- */
-export function valueTransferImplication(
-  callBytes: Uint8Array,
-  signingPayload: Uint8Array,
-): Uint8Array {
-  const following = signingPayload.subarray(callBytes.length + 1);
-  const out = new Uint8Array(1 + callBytes.length + following.length);
-  out.set(callBytes, 1);
-  out.set(following, 1 + callBytes.length);
-  return out;
-}
-
-/** ed25519 signature over `blake2_256` of the position-0 inherited implication; `undefined` (=> `None`) is rejected with `System.CallFiltered`. */
-export function buildAuthorizeValueTransfer(
-  authorizationKey: Uint8Array | undefined,
-  implication: Uint8Array,
-): string | undefined {
-  if (!authorizationKey) return undefined;
-  return toHex(ed25519.sign(blake2_256(implication), authorizationKey));
-}
-
+/** Explicit values of the origin extensions: the coin itself is the origin (`AsCoinage::AsCoin`). */
 const COINAGE_ORIGIN_EXTENSIONS = {
-  VerifyMultiSignature: { value: Enum("Disabled") },
-  AsPerson: { value: undefined },
-  AsProofOfInkParticipant: { value: undefined },
-  ScoreAsParticipant: { value: undefined },
-  GameAsInvited: { value: undefined },
-  PeopleLiteAuth: { value: undefined },
-  AsMember: { value: undefined },
-  AsCoinage: { value: Enum("AsCoin") },
-  AsResources: { value: undefined },
-  HonourAuth: { value: undefined },
-  AuthorizeCall: { value: undefined },
-  RestrictOrigins: { value: true },
+  AsPerson: undefined,
+  AsProofOfInkParticipant: undefined,
+  ScoreAsParticipant: undefined,
+  GameAsInvited: undefined,
+  PeopleLiteAuth: undefined,
+  AsMember: undefined,
+  AsCoinage: Enum("AsCoin"),
+  AsResources: undefined,
+  HonourAuth: undefined,
+  AuthorizeCall: undefined,
+  RestrictOrigins: true,
 };
 
 /**
@@ -151,7 +112,9 @@ export interface SettlementChain {
    * Claims the coin into a settlement-controlled purse account via
    * `Coinage.transfer` under an AsCoin origin — the RFC-0006 top-up: it moves
    * the bearer coin to a key only we control (re-derivable from the settlement
-   * mnemonic), preventing double-spend. Throws on dispatch failure.
+   * mnemonic), preventing double-spend. Sent as an extrinsic-v5 general
+   * transaction so the coin, which holds no native balance, pays no fee (see
+   * `buildGeneralTransaction`). Throws on dispatch failure.
    *
    * Resolves at **inclusion**, not finalization. GRANDPA on the People chain
    * trails the best block by ~12 blocks (minutes, when block production
@@ -174,11 +137,9 @@ export function createSettlementChain(options: {
   rpcUrl: string;
   mnemonic: string;
   accountPath: string;
-  /** People-chain value-transfer authorization seed (32-byte ed25519); see `buildAuthorizeValueTransfer`. */
-  authorizationKey?: Uint8Array;
   /**
    * Hard upper bound on how long `transferCoin` waits for inclusion before
-   * reconciling against chain state — without it a quiet `signSubmitAndWatch`
+   * reconciling against chain state — without it a quiet `submitAndWatch`
    * stalls the claim worker forever and freezes every later payment.
    */
   inclusionTimeoutMs?: number;
@@ -190,18 +151,19 @@ export function createSettlementChain(options: {
   /** Finality watchers outlive the transfers that spawned them; `close` must not leak them. */
   const finalityWatchers = new Set<Subscription>();
 
-  const api = () => {
+  const connection = (): PolkadotClient => {
     try {
       if (!client) {
         client = createClient(getWsProvider(options.rpcUrl));
         log.info({ event: "settlement_chain_connection_initialized", destinationAddress });
       }
-      return client.getUnsafeApi();
+      return client;
     } catch (err) {
       log.error({ event: "settlement_chain_connection_failed", destinationAddress, err });
       throw err;
     }
   };
+  const api = () => connection().getUnsafeApi();
 
   const coinExists = async (coinAddress: string): Promise<boolean> => {
     try {
@@ -247,33 +209,27 @@ export function createSettlementChain(options: {
       try {
         const tx = api().tx.Coinage.transfer({ to });
         const callBytes = await encodedCallBytes(tx);
-        const extensions = (authorization: string | undefined) => ({
-          ...COINAGE_ORIGIN_EXTENSIONS,
-          AuthorizeValueTransfer: { value: authorization },
-        });
-
-        let signingPayload: Uint8Array | undefined;
-        const capturingSigner = getPolkadotSigner(coinPublicKey, "Sr25519", (input) => {
-          signingPayload = input;
-          return sr25519.sign(input, ed25519Secret);
-        });
-        await tx.sign(capturingSigner, {
-          mortality: IMMORTAL,
-          customSignedExtensions: extensions(undefined),
-        });
-        if (!signingPayload) throw new Error("signing payload was not captured");
-
-        const submitOptions = {
-          mortality: IMMORTAL,
-          customSignedExtensions: extensions(
-            buildAuthorizeValueTransfer(
-              options.authorizationKey,
-              valueTransferImplication(callBytes, signingPayload),
-            ),
-          ),
-        };
-        const signer = getPolkadotSigner(coinPublicKey, "Sr25519", (input) =>
-          sr25519.sign(input, ed25519Secret),
+        const chain = connection();
+        const [block, chainSpec, version] = await Promise.all([
+          chain.getFinalizedBlock(),
+          chain.getChainSpecData(),
+          api().constants.System.Version() as Promise<{ spec_version: number; transaction_version: number }>,
+        ]);
+        const extrinsic = buildGeneralTransaction(
+          {
+            metadata: await chain.getMetadata(block.hash),
+            genesisHash: chainSpec.genesisHash,
+            specVersion: version.spec_version,
+            transactionVersion: version.transaction_version,
+          },
+          callBytes,
+          { publicKey: coinPublicKey, sign: (message) => sr25519.sign(message, ed25519Secret) },
+          COINAGE_ORIGIN_EXTENSIONS,
+        );
+        // The node reports no `signed` event for pre-built transactions; emit it so the hash surfaces before inclusion.
+        const events = concat(
+          of({ type: "signed" as const, txHash: toHex(blake2_256(extrinsic)) }),
+          chain.submitAndWatch(extrinsic),
         );
         const txHash = await new Promise<string | null>((resolve, reject) => {
           let subscription: Subscription | null = null;
@@ -332,7 +288,7 @@ export function createSettlementChain(options: {
             settleReject(new Error(reason));
           };
 
-          subscription = tx.signSubmitAndWatch(signer, submitOptions).subscribe({
+          subscription = events.subscribe({
             next: async (event) => {
               if (watchClosed) return;
               if (event.type === "signed") {
