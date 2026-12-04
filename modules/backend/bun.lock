@@ -14,6 +14,7 @@
         "@polkadot-labs/hdkd": "^0.0.29",
         "@polkadot-labs/hdkd-helpers": "^0.0.31",
         "@scalar/hono-api-reference": "^0.9.16",
+        "@scure/sr25519": "^2.2.0",
         "bullmq": "^5.34.0",
         "drizzle-orm": "^0.45.2",
         "hono": "^4.9.3",

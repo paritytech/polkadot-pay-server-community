@@ -17,7 +17,7 @@ const log = logger.child({ component: "settlement_chain" });
 
 const toHex = (bytes: Uint8Array): string => "0x" + Buffer.from(bytes).toString("hex");
 
-async function encodedCallBytes(tx: {
+export async function encodedCallBytes(tx: {
   getEncodedData: () => Promise<{ asBytes?: () => Uint8Array } | Uint8Array>;
 }): Promise<Uint8Array> {
   const data = await tx.getEncodedData();
@@ -27,7 +27,7 @@ async function encodedCallBytes(tx: {
 }
 
 /** Explicit values of the origin extensions: the coin itself is the origin (`AsCoinage::AsCoin`). */
-const COINAGE_ORIGIN_EXTENSIONS = {
+export const COINAGE_ORIGIN_EXTENSIONS = {
   AsPerson: undefined,
   AsProofOfInkParticipant: undefined,
   ScoreAsParticipant: undefined,
@@ -50,12 +50,17 @@ const COINAGE_ORIGIN_EXTENSIONS = {
  * terminal/host-signer.ts) so our derived public key and signatures match the
  * account the chain recorded in Coinage.CoinsByOwner.
  */
-function coinSecretToEd25519Bytes(coinSecret: Uint8Array): Uint8Array {
+export function coinSecretToEd25519Bytes(coinSecret: Uint8Array): Uint8Array {
   const scalar = numberToBytesLE(bytesToNumberLE(coinSecret.subarray(0, 32)) << 3n, 32);
   const ed = new Uint8Array(64);
   ed.set(scalar, 0);
   ed.set(coinSecret.subarray(32, 64), 32);
   return ed;
+}
+
+/** Derivation path of the settlement purse that receives the coin with this public key. */
+export function pursePath(accountPath: string, coinPublicKey: Uint8Array): string {
+  return `${accountPath}//purse//${Buffer.from(coinPublicKey.subarray(0, 15)).toString("hex")}`;
 }
 
 /** Hook failures are diagnostics, never a reason to fail or retry a transfer that already landed. */
@@ -191,9 +196,7 @@ export function createSettlementChain(options: {
 
   /** A fresh settlement-owned account per coin, so no destination ever holds two coins. */
   const purseAccountFor = (coinPublicKey: Uint8Array): string =>
-    ss58Address(
-      derive(`${options.accountPath}//purse//${Buffer.from(coinPublicKey.subarray(0, 15)).toString("hex")}`).publicKey,
-    );
+    ss58Address(derive(pursePath(options.accountPath, coinPublicKey)).publicKey);
 
   return {
     destinationAddress,
