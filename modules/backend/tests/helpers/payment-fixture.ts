@@ -65,9 +65,9 @@ export function buildStatementHex(input: {
   paymentId: string; paymentPubkeyHex: string; amount: string; coinFill?: number; payloadId?: string;
 }): string {
   const envelope = buildFixture({
-    merchantPubCompressed: hexToBytes(input.paymentPubkeyHex),
+    merchantPub: hexToBytes(input.paymentPubkeyHex),
     ephemeralPriv: new Uint8Array(Array.from({ length: 32 }, (_, index) => index + 1)),
-    iv: new Uint8Array(Array.from({ length: 12 }, (_, index) => 160 + index)),
+    nonce: new Uint8Array(Array.from({ length: 12 }, (_, index) => 160 + index)),
     payload: { amount: input.amount, timestamp: 1770000000000n, coins: [new Uint8Array(64).fill(input.coinFill ?? 7)], id: input.payloadId ?? input.paymentId },
   }).envelopeBytes;
   return `0x${[compactEncode(5), "00", "00", "00".repeat(64), "00".repeat(32), "02", "00".repeat(8), "03", "00".repeat(32), "04", "00".repeat(32), "08", compactEncode(envelope.length), bytesToHex(envelope)].join("")}`;

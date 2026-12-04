@@ -2,16 +2,15 @@
 // @paritytech
 import { Enum, createClient } from "polkadot-api";
 import type { PolkadotClient } from "polkadot-api";
-import { getPolkadotSigner } from "polkadot-api/signer";
 import { getWsProvider } from "polkadot-api/ws";
 import { sr25519CreateDerive } from "@polkadot-labs/hdkd";
 import { entropyToMiniSecret, mnemonicToEntropy, sr25519, ss58Address } from "@polkadot-labs/hdkd-helpers";
 import { bytesToNumberLE, numberToBytesLE } from "@noble/curves/utils.js";
-import { ed25519 } from "@noble/curves/ed25519.js";
-import type { Subscription } from "rxjs";
+import { concat, of, type Subscription } from "rxjs";
 
 import { logger } from "../../lib/logger";
-import { blake2_256, inheritedImplication } from "./coinage/scale";
+import { buildGeneralTransaction } from "./coinage/general-tx";
+import { blake2_256 } from "./coinage/scale";
 import { deriveSettlementAddress } from "./settlement.mnemonic";
 
 const log = logger.child({ component: "settlement_chain" });
@@ -27,57 +26,19 @@ async function encodedCallBytes(tx: {
   throw new Error("unexpected encoded call shape");
 }
 
-/**
- * A mortal era would anchor `CheckEra`'s implicit to a fresh block hash between
- * the payload-capturing pass and submission, invalidating the authorization
- * signature. Immortal pins it to genesis; replay is not a concern because the
- * transfer consumes the coin.
- */
-const IMMORTAL = { mortal: false } as const;
-
-/**
- * FRAME `ImplicationParts` for the extension at pipeline position 0, which
- * encodes as `base ++ explicit ++ implicit` where `base` is
- * `TxBaseImplication((extension_version, call))`. `signingPayload` is the
- * classic payload polkadot-api signs (`call ++ every explicit ++ every
- * implicit`), so dropping the byte at `callBytes.length` removes this
- * extension's own explicit and leaves the following extensions' data — taking
- * spec version, transaction version, genesis, era and tip straight from
- * polkadot-api instead of reproducing them.
- */
-export function valueTransferImplication(
-  callBytes: Uint8Array,
-  signingPayload: Uint8Array,
-): Uint8Array {
-  const following = signingPayload.subarray(callBytes.length + 1);
-  const out = new Uint8Array(1 + callBytes.length + following.length);
-  out.set(callBytes, 1);
-  out.set(following, 1 + callBytes.length);
-  return out;
-}
-
-/** ed25519 signature over `blake2_256` of the position-0 inherited implication; `undefined` (=> `None`) is rejected with `System.CallFiltered`. */
-export function buildAuthorizeValueTransfer(
-  authorizationKey: Uint8Array | undefined,
-  implication: Uint8Array,
-): string | undefined {
-  if (!authorizationKey) return undefined;
-  return toHex(ed25519.sign(blake2_256(implication), authorizationKey));
-}
-
+/** Explicit values of the origin extensions: the coin itself is the origin (`AsCoinage::AsCoin`). */
 const COINAGE_ORIGIN_EXTENSIONS = {
-  VerifyMultiSignature: { value: Enum("Disabled") },
-  AsPerson: { value: undefined },
-  AsProofOfInkParticipant: { value: undefined },
-  ScoreAsParticipant: { value: undefined },
-  GameAsInvited: { value: undefined },
-  PeopleLiteAuth: { value: undefined },
-  AsMember: { value: undefined },
-  AsCoinage: { value: Enum("AsCoin") },
-  AsResources: { value: undefined },
-  HonourAuth: { value: undefined },
-  AuthorizeCall: { value: undefined },
-  RestrictOrigins: { value: true },
+  AsPerson: undefined,
+  AsProofOfInkParticipant: undefined,
+  ScoreAsParticipant: undefined,
+  GameAsInvited: undefined,
+  PeopleLiteAuth: undefined,
+  AsMember: undefined,
+  AsCoinage: Enum("AsCoin"),
+  AsResources: undefined,
+  HonourAuth: undefined,
+  AuthorizeCall: undefined,
+  RestrictOrigins: true,
 };
 
 /**
@@ -134,6 +95,15 @@ export type CoinTransferHooks = {
 
 export type CoinDisposition = "source" | "purse" | "missing";
 
+/**
+ * Where a claimed coin stands against finality — the evidence chat transfers use:
+ * `finalized` (at the finalized head the coin is gone from its source account and
+ * held by our purse), `pending` (our purse holds it at the best head; finality has
+ * not caught up), or `reverted` (the best head no longer shows our purse holding
+ * it — the claim was dropped and must be replayed).
+ */
+export type CoinFinality = "finalized" | "pending" | "reverted";
+
 export interface SettlementChain {
   readonly destinationAddress: string;
   /** The on-chain account a coin secret controls — the `Coinage.CoinsByOwner` key. */
@@ -147,18 +117,23 @@ export interface SettlementChain {
    * consumed by a third party; unrecoverable).
    */
   coinDisposition(coinSecret: Uint8Array): Promise<CoinDisposition>;
+  /** Whether this coin's claim into its purse is final; see `CoinFinality`. */
+  coinFinality(coinSecret: Uint8Array): Promise<CoinFinality>;
   /**
    * Claims the coin into a settlement-controlled purse account via
    * `Coinage.transfer` under an AsCoin origin — the RFC-0006 top-up: it moves
    * the bearer coin to a key only we control (re-derivable from the settlement
-   * mnemonic), preventing double-spend. Throws on dispatch failure.
+   * mnemonic), preventing double-spend. Sent as an extrinsic-v5 general
+   * transaction so the coin, which holds no native balance, pays no fee (see
+   * `buildGeneralTransaction`). Throws on dispatch failure.
    *
    * Resolves at **inclusion**, not finalization. GRANDPA on the People chain
    * trails the best block by ~12 blocks (minutes, when block production
-   * stalls), and blocking on it stalled the merchant-visible lifecycle for
-   * ~4 minutes per payment while outliving the settlement job lock. Inclusion
-   * is the honest signal: the coin is ours in either outcome, so a reorg only
-   * means the sweep must be replayed — which `onDropped` reports.
+   * stalls), and blocking on it stalled the claim job while outliving its
+   * lock. The claim attempt ends at inclusion (`confirming`); the settlement
+   * worker then polls `coinFinality` and settles once every claim is final.
+   * A reorg before that only means the claim must be replayed — which
+   * `onDropped` and a `reverted` finality reading report.
    *
    * If inclusion never arrives within `options.inclusionTimeoutMs`, the
    * subscription is released and the coin is reconciled: only this service
@@ -174,11 +149,9 @@ export function createSettlementChain(options: {
   rpcUrl: string;
   mnemonic: string;
   accountPath: string;
-  /** People-chain value-transfer authorization seed (32-byte ed25519); see `buildAuthorizeValueTransfer`. */
-  authorizationKey?: Uint8Array;
   /**
    * Hard upper bound on how long `transferCoin` waits for inclusion before
-   * reconciling against chain state — without it a quiet `signSubmitAndWatch`
+   * reconciling against chain state — without it a quiet `submitAndWatch`
    * stalls the claim worker forever and freezes every later payment.
    */
   inclusionTimeoutMs?: number;
@@ -190,27 +163,28 @@ export function createSettlementChain(options: {
   /** Finality watchers outlive the transfers that spawned them; `close` must not leak them. */
   const finalityWatchers = new Set<Subscription>();
 
-  const api = () => {
+  const connection = (): PolkadotClient => {
     try {
       if (!client) {
         client = createClient(getWsProvider(options.rpcUrl));
         log.info({ event: "settlement_chain_connection_initialized", destinationAddress });
       }
-      return client.getUnsafeApi();
+      return client;
     } catch (err) {
       log.error({ event: "settlement_chain_connection_failed", destinationAddress, err });
       throw err;
     }
   };
+  const api = () => connection().getUnsafeApi();
 
-  const coinExists = async (coinAddress: string): Promise<boolean> => {
+  const coinExists = async (coinAddress: string, at: "best" | "finalized" = "best"): Promise<boolean> => {
     try {
-      const existing = await api().query.Coinage.CoinsByOwner.getValue(coinAddress, { at: "best" });
+      const existing = await api().query.Coinage.CoinsByOwner.getValue(coinAddress, { at });
       const present = existing !== undefined;
-      log.debug({ event: "settlement_coin_presence_checked", coinAddress, present });
+      log.debug({ event: "settlement_coin_presence_checked", coinAddress, at, present });
       return present;
     } catch (err) {
-      log.error({ event: "settlement_coin_presence_check_failed", coinAddress, err });
+      log.error({ event: "settlement_coin_presence_check_failed", coinAddress, at, err });
       throw err;
     }
   };
@@ -238,6 +212,18 @@ export function createSettlementChain(options: {
       return "missing";
     },
 
+    async coinFinality(coinSecret) {
+      const coinPublicKey = sr25519.getPublicKey(coinSecretToEd25519Bytes(coinSecret));
+      const source = ss58Address(coinPublicKey);
+      const purse = purseAccountFor(coinPublicKey);
+      const [sourceFinalized, purseFinalized] = await Promise.all([
+        coinExists(source, "finalized"),
+        coinExists(purse, "finalized"),
+      ]);
+      if (purseFinalized && !sourceFinalized) return "finalized";
+      return (await coinExists(purse, "best")) ? "pending" : "reverted";
+    },
+
     async transferCoin(coinSecret, hooks) {
       const ed25519Secret = coinSecretToEd25519Bytes(coinSecret);
       const coinPublicKey = sr25519.getPublicKey(ed25519Secret);
@@ -247,33 +233,27 @@ export function createSettlementChain(options: {
       try {
         const tx = api().tx.Coinage.transfer({ to });
         const callBytes = await encodedCallBytes(tx);
-        const extensions = (authorization: string | undefined) => ({
-          ...COINAGE_ORIGIN_EXTENSIONS,
-          AuthorizeValueTransfer: { value: authorization },
-        });
-
-        let signingPayload: Uint8Array | undefined;
-        const capturingSigner = getPolkadotSigner(coinPublicKey, "Sr25519", (input) => {
-          signingPayload = input;
-          return sr25519.sign(input, ed25519Secret);
-        });
-        await tx.sign(capturingSigner, {
-          mortality: IMMORTAL,
-          customSignedExtensions: extensions(undefined),
-        });
-        if (!signingPayload) throw new Error("signing payload was not captured");
-
-        const submitOptions = {
-          mortality: IMMORTAL,
-          customSignedExtensions: extensions(
-            buildAuthorizeValueTransfer(
-              options.authorizationKey,
-              valueTransferImplication(callBytes, signingPayload),
-            ),
-          ),
-        };
-        const signer = getPolkadotSigner(coinPublicKey, "Sr25519", (input) =>
-          sr25519.sign(input, ed25519Secret),
+        const chain = connection();
+        const [block, chainSpec, version] = await Promise.all([
+          chain.getFinalizedBlock(),
+          chain.getChainSpecData(),
+          api().constants.System.Version() as Promise<{ spec_version: number; transaction_version: number }>,
+        ]);
+        const extrinsic = buildGeneralTransaction(
+          {
+            metadata: await chain.getMetadata(block.hash),
+            genesisHash: chainSpec.genesisHash,
+            specVersion: version.spec_version,
+            transactionVersion: version.transaction_version,
+          },
+          callBytes,
+          { publicKey: coinPublicKey, sign: (message) => sr25519.sign(message, ed25519Secret) },
+          COINAGE_ORIGIN_EXTENSIONS,
+        );
+        // The node reports no `signed` event for pre-built transactions; emit it so the hash surfaces before inclusion.
+        const events = concat(
+          of({ type: "signed" as const, txHash: toHex(blake2_256(extrinsic)) }),
+          chain.submitAndWatch(extrinsic),
         );
         const txHash = await new Promise<string | null>((resolve, reject) => {
           let subscription: Subscription | null = null;
@@ -332,7 +312,7 @@ export function createSettlementChain(options: {
             settleReject(new Error(reason));
           };
 
-          subscription = tx.signSubmitAndWatch(signer, submitOptions).subscribe({
+          subscription = events.subscribe({
             next: async (event) => {
               if (watchClosed) return;
               if (event.type === "signed") {

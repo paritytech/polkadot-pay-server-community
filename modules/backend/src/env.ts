@@ -39,13 +39,6 @@ export const envSchema = z.object({
   SETTLEMENT_ACCOUNT_PATH: z.string().default(""),
   SETTLEMENT_POLL_MS: z.coerce.number().int().positive().default(20_000),
   SETTLEMENT_MAX_CLAIM_ATTEMPTS: z.coerce.number().int().positive().default(5),
-  PAYMENTS_V1_AUTH_KEY: z.preprocess(
-    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
-    z
-      .string()
-      .regex(/^0x[0-9a-fA-F]{64}$/, "PAYMENTS_V1_AUTH_KEY must be a 0x-prefixed 32-byte (64 hex character) ed25519 seed")
-      .optional(),
-  ),
 });
 
 export type Config = {
@@ -60,8 +53,6 @@ export type Config = {
   signupCode: string;
   operatorMnemonic?: string;
   settlement: { accountPath: string; pollMs: number; maxClaimAttempts: number };
-  /** 32-byte ed25519 seed for the `AuthorizeValueTransfer` signed extension; undefined => Coinage value transfers fail with `System.CallFiltered`. */
-  paymentsV1AuthKey?: Uint8Array;
 };
 
 
@@ -87,9 +78,6 @@ function parseEnv(): Config {
     masterKey: Uint8Array.from(env.MASTER_KEY.match(/.{1,2}/g)!.map((byte) => Number.parseInt(byte, 16))),
     signupCode: env.SIGNUP_CODE,
     operatorMnemonic: env.OPERATOR_MNEMONIC,
-    paymentsV1AuthKey: env.PAYMENTS_V1_AUTH_KEY
-      ? Uint8Array.from(env.PAYMENTS_V1_AUTH_KEY.slice(2).match(/.{1,2}/g)!.map((byte: string) => Number.parseInt(byte, 16)))
-      : undefined,
     settlement: { accountPath: env.SETTLEMENT_ACCOUNT_PATH, pollMs: env.SETTLEMENT_POLL_MS, maxClaimAttempts: env.SETTLEMENT_MAX_CLAIM_ATTEMPTS },
   };
 }

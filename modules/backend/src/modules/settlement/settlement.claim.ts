@@ -6,8 +6,9 @@ import {
   failPaymentSettlement,
   findPaymentByIdAnyMerchant,
   leasePaymentForSettlement,
-  markPaymentClaimed,
   markPaymentConfirmingIfComplete,
+  markPaymentSettled,
+  parkConfirmingPayment,
   recordSubmittedClaimTxHash,
   recordIncludedPaymentCoin,
   releasePaymentSettlement,
@@ -47,7 +48,7 @@ const delay = (ms: number): Promise<void> => {
   return promise;
 };
 
-async function emitSettlementEvent(deps: ClaimDeps, paymentId: string, type: SettlementEventType): Promise<void> {
+async function emitSettlementEvent(deps: Pick<ClaimDeps, "notify">, paymentId: string, type: SettlementEventType): Promise<void> {
   if (!deps.notify) return;
   try {
     await deps.notify(paymentId, type);
@@ -283,9 +284,9 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
       const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
       if (rejected) throw rejected.reason;
       await transitions.enqueue(async () => {
-        const settled = await markPaymentClaimed(db, payment.id, payment.claim_tx_hash, Date.now());
-        if (!settled) return;
-        await emitSettlementEvent(deps, payment.id, "payment.settled");
+        const previous = await parkConfirmingPayment(db, payment.id, payment.claim_tx_hash, Date.now());
+        // Coins already held by their purses fire no `onIncluded`, so this may be the first confirmation.
+        if (previous === "settling") await emitSettlementEvent(deps, payment.id, "payment.confirming");
       });
       await transitions.drain();
       log.info({
@@ -311,6 +312,39 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
   } finally {
     clearInterval(heartbeat);
   }
+}
+
+export type FinalityDeps = Pick<ClaimDeps, "db" | "chain" | "notify">;
+
+/**
+ * Moves a parked `confirming` payment to its final state, mirroring chat's
+ * `claimed` → `claimedFinalized`: settles once every coin's claim is in a
+ * finalized block, and reopens the claim if any coin's claim left the best
+ * chain. Otherwise leaves it for the next poll.
+ */
+export async function confirmPaymentFinality(deps: FinalityDeps, paymentId: string): Promise<void> {
+  const { db, chain } = deps;
+  const payment = await findPaymentByIdAnyMerchant(db, paymentId);
+  if (!payment || payment.status !== "confirming" || payment.settling_since !== null || !payment.coins_enc) return;
+
+  const coins = splitSealedCoins(payment.coins_enc);
+  const readings = await Promise.all(coins.map(async (coin) => ({ coin, finality: await chain.coinFinality(coin) })));
+  const reverted = readings.filter((reading) => reading.finality === "reverted").map((reading) => chain.coinAddress(reading.coin));
+  if (reverted.length > 0) {
+    for (const coinAddress of reverted) {
+      const txHash = payment.claim_included_coins[coinAddress];
+      if (txHash !== undefined) await removeIncludedPaymentCoin(db, payment.id, coinAddress, txHash);
+    }
+    const reopened = await reopenConfirmingPayment(db, payment.id, `${reverted.length} claim(s) no longer on chain`);
+    log.warn({ event: "settlement_claim_reverted", paymentId: payment.id, revertedCoinAddresses: reverted, reopened });
+    if (reopened) await emitSettlementEvent(deps, payment.id, "payment.settling");
+    return;
+  }
+  if (readings.some((reading) => reading.finality !== "finalized")) return;
+
+  if (!(await markPaymentSettled(db, payment.id, Date.now()))) return;
+  log.info({ event: "settlement_claim_settled", paymentId: payment.id, coinCount: coins.length });
+  await emitSettlementEvent(deps, payment.id, "payment.settled");
 }
 
 export async function claimPaymentById(deps: ClaimDeps, paymentId: string): Promise<void> {

@@ -45,36 +45,6 @@ describe("environment mnemonic validation", () => {
   });
 });
 
-describe("environment PAYMENTS_V1_AUTH_KEY validation", () => {
-  it("accepts a 0x-prefixed 32-byte ed25519 seed", () => {
-    const result = loadConfig({
-      environment: { PAYMENTS_V1_AUTH_KEY: "0x" + "07".repeat(32) },
-    });
-
-    expect(result.exitCode).toBe(0);
-  });
-
-  it("accepts an unset PAYMENTS_V1_AUTH_KEY (authorization disabled)", () => {
-    const result = loadConfig({ unset: ["PAYMENTS_V1_AUTH_KEY"] });
-
-    expect(result.exitCode).toBe(0);
-  });
-
-  it("rejects a PAYMENTS_V1_AUTH_KEY missing the 0x prefix", () => {
-    const result = loadConfig({ environment: { PAYMENTS_V1_AUTH_KEY: "07".repeat(32) } });
-
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr.toString()).toContain("PAYMENTS_V1_AUTH_KEY must be a 0x-prefixed 32-byte");
-  });
-
-  it("rejects a PAYMENTS_V1_AUTH_KEY with the wrong byte length", () => {
-    const result = loadConfig({ environment: { PAYMENTS_V1_AUTH_KEY: "0x" + "07".repeat(16) } });
-
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr.toString()).toContain("PAYMENTS_V1_AUTH_KEY must be a 0x-prefixed 32-byte");
-  });
-});
-
 describe("environment SIGNUP_CODE validation", () => {
   it("accepts a non-empty SIGNUP_CODE", () => {
     const result = loadConfig({ environment: { SIGNUP_CODE: "open-merchants-2026" } });

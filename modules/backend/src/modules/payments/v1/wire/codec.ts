@@ -43,9 +43,9 @@ export const COIN_SECRET_BYTES = 64;
 
 /** Statement-store envelope. Wire field order: encryptedData, ephemeralPublicKey. */
 export interface PaymentProcessorEncryptedPayloadV1 {
-  /** AES-256-GCM(IV(12) ‖ ciphertext ‖ tag(16)) over SCALE(PaymentProcessorPaymentDataV1). */
+  /** ChaCha20-Poly1305(nonce(12) ‖ ciphertext ‖ tag(16)) over SCALE(PaymentProcessorPaymentDataV1). */
   encryptedData: Uint8Array;
-  /** Raw uncompressed P-256 point (0x04 ‖ X(32) ‖ Y(32)). Exactly 65 bytes. */
+  /** Sender's ephemeral X25519 public key: raw 32-byte RFC 7748 u-coordinate, no prefix. */
   ephemeralPublicKey: Uint8Array;
 }
 
@@ -67,12 +67,18 @@ export interface PaymentProcessorPaymentDataV1 {
 }
 
 /**
- * SCALE codec for the envelope. The 65-byte ephemeral pubkey is fixed-length;
- * the encrypted blob is length-prefixed.
+ * Raw X25519 public key length. Any 32-byte string is a valid key, so length is
+ * the whole shape; legacy 33/65-byte P-256 encodings fail by construction.
+ */
+export const EPHEMERAL_KEY_BYTES = 32;
+
+/**
+ * SCALE codec for the envelope. The 32-byte ephemeral pubkey is fixed-length
+ * (`@FixedLength(32)` on the sender); the encrypted blob is length-prefixed.
  */
 export const PaymentProcessorEncryptedPayloadV1Codec = Struct({
   encryptedData: Bytes(),
-  ephemeralPublicKey: Bytes(65),
+  ephemeralPublicKey: Bytes(EPHEMERAL_KEY_BYTES),
 });
 
 /**
@@ -137,14 +143,9 @@ export class CodecError extends Error {
 }
 
 function assertEphemeralKeyShape(bytes: Uint8Array): void {
-  if (bytes.length !== 65) {
+  if (bytes.length !== EPHEMERAL_KEY_BYTES) {
     throw new CodecError(
-      `ephemeralPublicKey must be 65 bytes (got ${bytes.length})`,
-    );
-  }
-  if (bytes[0] !== 0x04) {
-    throw new CodecError(
-      `ephemeralPublicKey must be uncompressed (prefix 0x04, got 0x${bytes[0]?.toString(16) ?? "??"})`,
+      `ephemeralPublicKey must be a raw ${EPHEMERAL_KEY_BYTES}-byte X25519 key (got ${bytes.length})`,
     );
   }
 }

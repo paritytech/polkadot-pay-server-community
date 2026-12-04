@@ -88,29 +88,26 @@ describe("PaymentProcessorPaymentDataV1 codec", () => {
 });
 
 describe("PaymentProcessorEncryptedPayloadV1 codec", () => {
-  it("round-trips an envelope and pins the 65-byte fixed pubkey", () => {
-    const ephemeral = new Uint8Array(65);
-    ephemeral[0] = 0x04;
-    ephemeral.fill(0x07, 1);
+  it("round-trips an envelope and pins the 32-byte fixed pubkey without a length prefix", () => {
+    const ephemeral = new Uint8Array(32).fill(0x07);
     const env = { encryptedData: new Uint8Array([1, 2, 3, 4, 5]), ephemeralPublicKey: ephemeral };
-    const decoded = decodePaymentProcessorEncryptedPayloadV1(encodePaymentProcessorEncryptedPayloadV1(env));
+    const bytes = encodePaymentProcessorEncryptedPayloadV1(env);
+    expect(bytes.length).toBe(1 + 5 + 32);
+    const decoded = decodePaymentProcessorEncryptedPayloadV1(bytes);
     expect([...decoded.encryptedData]).toEqual([1, 2, 3, 4, 5]);
-    expect(decoded.ephemeralPublicKey.length).toBe(65);
-    expect(decoded.ephemeralPublicKey[0]).toBe(0x04);
+    expect([...decoded.ephemeralPublicKey]).toEqual([...ephemeral]);
   });
 
-  it("rejects an ephemeral pubkey that is not 65 bytes on encode", () => {
-    const ephemeral = new Uint8Array(33);
-    ephemeral[0] = 0x02;
+  it("rejects the legacy 65-byte P-256 ephemeral key on encode", () => {
+    const legacy = new Uint8Array(65);
+    legacy[0] = 0x04;
     expect(() =>
-      encodePaymentProcessorEncryptedPayloadV1({ encryptedData: new Uint8Array([1]), ephemeralPublicKey: ephemeral }),
+      encodePaymentProcessorEncryptedPayloadV1({ encryptedData: new Uint8Array([1]), ephemeralPublicKey: legacy }),
     ).toThrow(CodecError);
   });
 
-  it("rejects an ephemeral pubkey with a non-0x04 prefix on decode", () => {
-    const badPub = new Uint8Array(65);
-    badPub[0] = 0x05;
-    const bytes = new Uint8Array([0x04, 0xaa, ...badPub]);
-    expect(() => decodePaymentProcessorEncryptedPayloadV1(bytes)).toThrow(CodecError);
+  it("rejects an envelope too short to hold the 32-byte key on decode", () => {
+    const bytes = new Uint8Array([0x04, 0xaa, ...new Uint8Array(31)]);
+    expect(() => decodePaymentProcessorEncryptedPayloadV1(bytes)).toThrow();
   });
 });

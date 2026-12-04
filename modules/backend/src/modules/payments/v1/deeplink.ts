@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
+import { X25519_KEY_BYTES } from "./keys.ts";
 export const PAYMENT_PROCESSOR_DEEPLINK_BASE = "polkadotapp://pay/cheque";
 export const MAX_AMOUNT = 10000;
 
@@ -11,12 +12,10 @@ function base64url(bytes: Uint8Array): string {
     .replace(/=+$/g, "");
 }
 
-function assertKeyShape(publicKeyCompressed: Uint8Array): void {
-  if (publicKeyCompressed.length !== 33) {
-    throw new Error(`compressed public key must be 33 bytes (got ${publicKeyCompressed.length})`);
-  }
-  if (publicKeyCompressed[0] !== 0x02 && publicKeyCompressed[0] !== 0x03) {
-    throw new Error("compressed public key must use SEC1 compressed encoding");
+/** The Polkadot App accepts only a raw 32-byte X25519 key (`requireX25519PublicKey`, App PR #973). */
+function assertKeyShape(publicKey: Uint8Array): void {
+  if (publicKey.length !== X25519_KEY_BYTES) {
+    throw new Error(`key must be a raw ${X25519_KEY_BYTES}-byte X25519 public key (got ${publicKey.length})`);
   }
 }
 
@@ -40,7 +39,7 @@ export function normalizeAmount(amount: string): string {
 export interface PaymentProcessorDeeplinkParams {
   id: string;
   amount: string;
-  publicKeyCompressed: Uint8Array;
+  publicKey: Uint8Array;
   name?: string;
 }
 
@@ -49,11 +48,11 @@ export function buildPaymentProcessorDeeplink(params: PaymentProcessorDeeplinkPa
     throw new Error(`payment id must be non-empty alphanumeric: ${JSON.stringify(params.id)}`);
   }
 
-  assertKeyShape(params.publicKeyCompressed);
+  assertKeyShape(params.publicKey);
   const search = new URLSearchParams({
     id: params.id,
     amount: normalizeAmount(params.amount),
-    key: base64url(params.publicKeyCompressed),
+    key: base64url(params.publicKey),
   });
 
   const name = params.name?.trim();

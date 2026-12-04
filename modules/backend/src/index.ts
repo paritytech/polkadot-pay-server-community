@@ -26,7 +26,6 @@ const settlementChain = config.operatorMnemonic !== undefined
       rpcUrl: config.peopleRpcUrl,
       mnemonic: config.operatorMnemonic,
       accountPath: config.settlement.accountPath,
-      authorizationKey: config.paymentsV1AuthKey,
     })
   : null;
 const settlementQueue = settlementChain !== null
@@ -74,12 +73,6 @@ if (settlementWorker && settlementQueue && settlementChain) {
     event: "settlement_service_started",
     destinationAddress: settlementChain.destinationAddress,
   });
-  if (config.paymentsV1AuthKey === undefined) {
-    log.warn({
-      event: "settlement_authorization_key_missing",
-      message: "PAYMENTS_V1_AUTH_KEY is unset; Coinage coin transfers will be rejected with System.CallFiltered",
-    });
-  }
 }
 
 const server = Bun.serve({ port: config.port, fetch: app.fetch });
