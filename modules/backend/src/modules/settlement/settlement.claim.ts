@@ -17,8 +17,9 @@ import {
   touchPaymentSettlementLease,
 } from "../../modules/payments/payments.repo";
 import type { PaymentRecord } from "../../modules/payments/payments.types";
-import type { SettlementChain } from "./settlement.chain";
+import type { CoinSnapshot, SettlementChain } from "./settlement.chain";
 import { splitSealedCoins } from "./settlement.coins";
+import { cashCents, formatPlanks } from "./settlement.value";
 
 const log = logger.child({ component: "settlement_claim" });
 
@@ -55,6 +56,26 @@ async function emitSettlementEvent(deps: Pick<ClaimDeps, "notify">, paymentId: s
   } catch (err) {
     log.error({ event: "settlement_event_emit_failed", paymentId, type, err });
   }
+}
+
+async function failClaim(deps: FinalityDeps, paymentId: string, message: string): Promise<void> {
+  if (!(await failPaymentSettlement(deps.db, paymentId, message))) return;
+  log.warn({ event: "settlement_claim_failed", paymentId, message });
+  await emitSettlementEvent(deps, paymentId, "payment.failed");
+}
+
+function checkCoinValue(payment: PaymentRecord, snapshot: CoinSnapshot): { error: string } | { excess: boolean; worth: string } {
+  let planks = 0n;
+  for (const coin of snapshot.coins) {
+    if (coin.disposition === "missing") continue;
+    if (coin.planks === null) return { error: "Payment includes funds in an unsupported currency" };
+    planks += coin.planks;
+  }
+  const available = planks * 100n;
+  const required = cashCents(payment.amount) * 10n ** BigInt(snapshot.decimals);
+  const worth = formatPlanks(planks, snapshot.decimals);
+  if (available < required) return { error: `Coins worth ${worth}, payment needs ${payment.amount}` };
+  return { excess: available > required, worth };
 }
 
 interface TransitionQueue {
@@ -97,8 +118,7 @@ async function retryOrFail(
 ): Promise<void> {
   const attempt = payment.claim_attempts + 1;
   if (attempt >= deps.maxAttempts) {
-    await failPaymentSettlement(deps.db, payment.id, message);
-    await emitSettlementEvent(deps, payment.id, "payment.failed");
+    await failClaim(deps, payment.id, message);
     log.error({
       event: "settlement_claim_failed",
       paymentId: payment.id,
@@ -132,8 +152,7 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
   }
   const attempt = payment.claim_attempts + 1;
   if (!payment.coins_enc) {
-    await failPaymentSettlement(db, payment.id, "no coins to settle");
-    await emitSettlementEvent(deps, payment.id, "payment.failed");
+    await failClaim(deps, payment.id, "no coins to settle");
     log.error({
       event: "settlement_claim_failed",
       paymentId: payment.id,
@@ -146,14 +165,19 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
 
   const coins = splitSealedCoins(payment.coins_enc);
   const inclusionSet = payment.claim_included_coins;
-  const coinsToTransfer = coins.filter((coin) => !(chain.coinAddress(coin) in inclusionSet));
+  const coinAddresses = coins.map((coin) => chain.coinAddress(coin));
+  if (new Set(coinAddresses).size !== coins.length) {
+    await failClaim(deps, payment.id, "Payment includes the same coin more than once");
+    return;
+  }
+  const coinCountToTransfer = coinAddresses.filter((address) => !(address in inclusionSet)).length;
   log.info({
     event: "settlement_claim_started",
     paymentId: payment.id,
     attempt,
     maxAttempts: deps.maxAttempts,
     coinCount: coins.length,
-    coinCountToTransfer: coinsToTransfer.length,
+    coinCountToTransfer,
     inclusionCount: Object.keys(inclusionSet).length,
     destinationAddress: chain.destinationAddress,
   });
@@ -169,37 +193,49 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
 
     try {
       const detectDeadline = Date.now() + (deps.coinDetectWindowMs ?? 30_000);
-      let dispositions = await Promise.all(
-        coinsToTransfer.map(async (coin) => ({ coin, disposition: await chain.coinDisposition(coin) })),
-      );
-      while (dispositions.some((entry) => entry.disposition === "missing") && Date.now() < detectDeadline) {
+      let snapshot = await chain.readCoins(coins);
+      while (snapshot.coins.some((coin) => coin.disposition === "missing") && Date.now() < detectDeadline) {
+        if (snapshot.coins.some((coin) => coin.disposition !== "missing" && coin.planks === null)) break;
         await delay(deps.coinDetectPollMs ?? 3_000);
-        dispositions = await Promise.all(
-          dispositions.map(async (entry) =>
-            entry.disposition === "missing"
-              ? { coin: entry.coin, disposition: await chain.coinDisposition(entry.coin) }
-              : entry,
-          ),
-        );
+        snapshot = await chain.readCoins(coins);
       }
-      const missing = dispositions.filter((entry) => entry.disposition === "missing");
+      if (snapshot.coins.some((coin) => coin.disposition !== "missing" && coin.planks === null)) {
+        await failClaim(deps, payment.id, "Payment includes funds in an unsupported currency");
+        return;
+      }
+      const missing = coinAddresses.filter((_, index) => snapshot.coins[index]!.disposition === "missing");
       if (missing.length > 0) {
         log.warn({
           event: "settlement_claim_coins_not_detected",
           paymentId: payment.id,
           attempt,
           maxAttempts: deps.maxAttempts,
-          missingCoinAddresses: missing.map((entry) => chain.coinAddress(entry.coin)),
+          missingCoinAddresses: missing,
         });
         throw new Error(
           `${missing.length} of ${coins.length} coins not yet on chain — the payer's coin transfers may still be in flight; will retry`,
         );
       }
-      for (const entry of dispositions) {
-        if (entry.disposition !== "purse") continue;
-        await recordIncludedPaymentCoin(db, payment.id, chain.coinAddress(entry.coin), RECONCILED_COIN_MARKER);
+      const valuation = checkCoinValue(payment, snapshot);
+      if ("error" in valuation) {
+        await failClaim(deps, payment.id, valuation.error);
+        return;
       }
-      const transferable = dispositions.filter((entry) => entry.disposition === "source").map((entry) => entry.coin);
+      if (valuation.excess) {
+        log.info({ event: "settlement_claim_overpaid", paymentId: payment.id, worth: valuation.worth, amount: payment.amount });
+      }
+      // Purse balances contribute to the same total on every attempt, even if an earlier
+      // attempt recorded inclusion. A recorded transaction is not itself evidence of value.
+      const transferable: Uint8Array[] = [];
+      for (const [index, coin] of coins.entries()) {
+        const address = coinAddresses[index]!;
+        if (address in inclusionSet) continue;
+        if (snapshot.coins[index]!.disposition === "purse") {
+          await recordIncludedPaymentCoin(db, payment.id, address, RECONCILED_COIN_MARKER);
+        } else {
+          transferable.push(coin);
+        }
+      }
       const stale = await findPaymentByIdAnyMerchant(db, payment.id);
       if (!stale || (stale.status !== "settling" && stale.status !== "confirming")) {
         log.error({
@@ -295,7 +331,7 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
         attempt,
         coinCount: coins.length,
         transferredCount: transferable.length,
-        purseRecoveredCount: coinsToTransfer.length - transferable.length,
+        purseRecoveredCount: coinCountToTransfer - transferable.length,
         txHash: payment.claim_tx_hash,
       });
     } catch (err) {
@@ -341,6 +377,20 @@ export async function confirmPaymentFinality(deps: FinalityDeps, paymentId: stri
     return;
   }
   if (readings.some((reading) => reading.finality !== "finalized")) return;
+
+  // Recheck the actual finalized holdings, not the preflight snapshot: a best-block
+  // reorganization can replace a coin, and older confirming payments had no preflight.
+  const snapshot = await chain.readCoins(coins, "finalized");
+  if (snapshot.coins.some((coin) => coin.disposition !== "purse")) return;
+  if (new Set(coins.map((coin) => chain.coinAddress(coin))).size !== coins.length) {
+    await failClaim(deps, payment.id, "Payment includes the same coin more than once");
+    return;
+  }
+  const valuation = checkCoinValue(payment, snapshot);
+  if ("error" in valuation) {
+    await failClaim(deps, payment.id, valuation.error);
+    return;
+  }
 
   if (!(await markPaymentSettled(db, payment.id, Date.now()))) return;
   log.info({ event: "settlement_claim_settled", paymentId: payment.id, coinCount: coins.length });

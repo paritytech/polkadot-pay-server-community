@@ -12,6 +12,7 @@ import { logger } from "../../lib/logger";
 import { buildGeneralTransaction } from "./coinage/general-tx";
 import { blake2_256 } from "./coinage/scale";
 import { deriveSettlementAddress } from "./settlement.mnemonic";
+import { denominationPlanks } from "./settlement.value";
 
 const log = logger.child({ component: "settlement_chain" });
 
@@ -93,7 +94,18 @@ export type CoinTransferHooks = {
   onDropped?: (txHash: string, reason: string) => void | Promise<void>;
 };
 
-export type CoinDisposition = "source" | "purse" | "missing";
+export type CoinReading =
+  | { disposition: "missing" }
+  | { disposition: "source" | "purse"; planks: bigint | null };
+
+export type CoinSnapshot = {
+  /** Same order as the supplied secrets; null planks means an unsupported Coinage instance. */
+  coins: CoinReading[];
+  decimals: number;
+};
+
+type StoredCoin = { instance_id: number; value: number };
+type StoredCoinageInstance = { asset_id: unknown; asset_unit: bigint };
 
 /**
  * Where a claimed coin stands against finality — the evidence chat transfers use:
@@ -110,13 +122,8 @@ export interface SettlementChain {
   coinAddress(coinSecret: Uint8Array): string;
   /** True when the coin still exists on-chain (owned, unspent) and can be claimed. */
   coinPresent(coinSecret: Uint8Array): Promise<boolean>;
-  /**
-   * Where the coin currently lives: `source` (still at the payer-minted
-   * account, claimable), `purse` (already held by our per-coin settlement
-   * purse — a prior transfer landed), or `missing` (absent from both —
-   * consumed by a third party; unrecoverable).
-   */
-  coinDisposition(coinSecret: Uint8Array): Promise<CoinDisposition>;
+  /** Read ownership and value together at one block; count a coin at its source or its purse, never both. */
+  readCoins(coinSecrets: readonly Uint8Array[], at?: "best" | "finalized"): Promise<CoinSnapshot>;
   /** Whether this coin's claim into its purse is final; see `CoinFinality`. */
   coinFinality(coinSecret: Uint8Array): Promise<CoinFinality>;
   /**
@@ -149,6 +156,8 @@ export function createSettlementChain(options: {
   rpcUrl: string;
   mnemonic: string;
   accountPath: string;
+  /** Coinage instance backing CASH on this network. */
+  coinageInstanceId?: number;
   /**
    * Hard upper bound on how long `transferCoin` waits for inclusion before
    * reconciling against chain state — without it a quiet `submitAndWatch`
@@ -157,6 +166,7 @@ export function createSettlementChain(options: {
   inclusionTimeoutMs?: number;
 }): SettlementChain {
   const inclusionTimeoutMs = options.inclusionTimeoutMs ?? 60_000;
+  const coinageInstanceId = options.coinageInstanceId ?? 0;
   const destinationAddress = deriveSettlementAddress(options.mnemonic, options.accountPath);
   const derive = sr25519CreateDerive(entropyToMiniSecret(mnemonicToEntropy(options.mnemonic)));
   let client: PolkadotClient | null = null;
@@ -205,11 +215,27 @@ export function createSettlementChain(options: {
       return coinExists(ss58Address(sr25519.getPublicKey(coinSecretToEd25519Bytes(coinSecret))));
     },
 
-    async coinDisposition(coinSecret) {
-      const coinPublicKey = sr25519.getPublicKey(coinSecretToEd25519Bytes(coinSecret));
-      if (await coinExists(ss58Address(coinPublicKey))) return "source";
-      if (await coinExists(purseAccountFor(coinPublicKey))) return "purse";
-      return "missing";
+    async readCoins(coinSecrets, at = "best") {
+      const chain = connection();
+      const block = at === "finalized" ? await chain.getFinalizedBlock() : (await chain.getBestBlocks())[0]!;
+      const point = { at: block.hash };
+      const { Coinage, Assets } = api().query;
+      const instance = await Coinage.Instances.getValue(coinageInstanceId, point) as StoredCoinageInstance | undefined;
+      if (!instance) throw new Error(`CASH Coinage instance ${coinageInstanceId} is unavailable`);
+      const [metadata, coins] = await Promise.all([
+        Assets.Metadata.getValue(instance.asset_id, point) as Promise<{ decimals: number }>,
+        Promise.all(coinSecrets.map(async (secret): Promise<CoinReading> => {
+          const publicKey = sr25519.getPublicKey(coinSecretToEd25519Bytes(secret));
+          const source = await Coinage.CoinsByOwner.getValue(ss58Address(publicKey), point) as StoredCoin | undefined;
+          const coin = source ?? await Coinage.CoinsByOwner.getValue(purseAccountFor(publicKey), point) as StoredCoin | undefined;
+          if (!coin) return { disposition: "missing" };
+          return {
+            disposition: source ? "source" : "purse",
+            planks: coin.instance_id === coinageInstanceId ? denominationPlanks(instance.asset_unit, coin.value) : null,
+          };
+        })),
+      ]);
+      return { coins, decimals: metadata.decimals };
     },
 
     async coinFinality(coinSecret) {

@@ -12,7 +12,7 @@ import {
 } from "../src/modules/payments/payments.repo.ts";
 import type { PaymentRecord } from "../src/modules/payments/payments.types.ts";
 import { SETTLEMENT_QUEUE_NAME, createSettlementQueue } from "../src/modules/settlement/settlement.queue.ts";
-import type { CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
+import type { CoinSnapshot, CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
 import type { SettlementQueue } from "../src/modules/settlement/settlement.queue.ts";
 import { createSettlementWorker } from "../src/modules/settlement/settlement.worker.ts";
 import { createTestDatabase, seedMerchantWithKey } from "./helpers/payment-fixture.ts";
@@ -137,8 +137,9 @@ class FakeSettlementChain implements SettlementChain {
     return true;
   }
 
-  async coinDisposition(): Promise<"source"> {
-    return "source";
+  async readCoins(secrets: readonly Uint8Array[], at: "best" | "finalized" = "best"): Promise<CoinSnapshot> {
+    const disposition = at === "best" ? "source" : "purse";
+    return { decimals: 6, coins: secrets.map(() => ({ disposition, planks: 20_000_000n })) };
   }
 
   async coinFinality(): Promise<"finalized"> {
