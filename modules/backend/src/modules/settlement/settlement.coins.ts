@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
 import { open } from "../../lib/crypto";
-import { COIN_SECRET_BYTES } from "../../modules/payments/v1/wire/codec";
+import { COIN_SECRET_BYTES } from "@parity/polkadot-pay";
 
 export function splitSealedCoins(coinsEnc: string): Uint8Array[] {
   const flat = open(coinsEnc);

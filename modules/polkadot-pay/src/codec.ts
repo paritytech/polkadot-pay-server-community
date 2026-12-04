@@ -2,23 +2,8 @@
 // @paritytech
 
 /**
- * VENDORED VERBATIM from the upstream payment-processor wire codec. Keep
- * byte-for-byte in sync — this is the shared wire contract, pinned to the
- * Android sender and the Python reference (the listener / cheque-QR scripts in
- * the upstream repo). This repo's copy lives at
- * `payment-processor-api/src/modules/payments/v1/wire/codec.ts`; do not "improve" it
- * locally without updating every peer.
- *
- * Coin secret keys are 64 bytes (`COIN_SECRET_BYTES`): the host's
- * `paymentTopUp(Coins)` only accepts 64-byte sr25519 secret keys (host-api
- * `Sr25519SecretKey = Bytes(64)`), matching the terminal-v1 reference. A
- * re-vendor MUST keep this 64 — never the legacy 32, which silently drops every
- * real cheque at decode and claims nothing.
- *
- * ─────────────────────────────────────────────────────────────────────
- * SCALE codecs for the Coinage POS receiver wire format.
- *
- * MIRRORS — byte-for-byte — the Android sender:
+ * SCALE codecs for the cheque the Polkadot App publishes to the statement store.
+ * Mirrors the Android sender byte for byte:
  *   - PaymentProcessorScale.kt:11-22  (PaymentProcessorPaymentDataV1)
  *   - PaymentProcessorScale.kt:29-35  (PaymentProcessorEncryptedPayloadV1)
  *
@@ -29,7 +14,8 @@
  *   - `ULong` → `u64` little-endian.
  *   - `List<T>` → SCALE `Vec<T>`.
  *
- * Field order is the contract. Do not reorder.
+ * Field order is the contract. Do not reorder. `vectors/v1.json` pins the bytes
+ * for every implementation, in any language.
  */
 import { Bytes, Struct, Vector, str, u64 } from "scale-ts";
 

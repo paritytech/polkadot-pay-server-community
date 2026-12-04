@@ -13,7 +13,7 @@ import {
   encodePaymentProcessorEncryptedPayloadV1,
   encodePaymentProcessorPaymentDataV1,
   type PaymentProcessorPaymentDataV1,
-} from "../src/modules/payments/v1/wire/codec.ts";
+} from "../src/codec.js";
 
 function coin(fill: number): Uint8Array {
   return new Uint8Array(64).fill(fill);

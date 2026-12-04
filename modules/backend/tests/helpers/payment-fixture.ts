@@ -3,7 +3,8 @@
 import "./test-env.ts";
 
 import { afterAll, afterEach } from "bun:test";
-import { buildFixture, bytesToHex, hexToBytes } from "../encrypt-fixture.ts";
+import { encryptPaymentData } from "@parity/polkadot-pay";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { createApiKeyRecord, createMerchantRecord } from "../../src/modules/accounts/accounts.repo.ts";
 import { sha256Hex } from "../../src/lib/crypto.ts";
 import { openDatabase, type Database } from "../../src/db/client.ts";
@@ -64,11 +65,11 @@ function compactEncode(value: number): string {
 export function buildStatementHex(input: {
   paymentId: string; paymentPubkeyHex: string; amount: string; coinFill?: number; payloadId?: string;
 }): string {
-  const envelope = buildFixture({
-    merchantPub: hexToBytes(input.paymentPubkeyHex),
-    ephemeralPriv: new Uint8Array(Array.from({ length: 32 }, (_, index) => index + 1)),
+  const envelope = encryptPaymentData({
+    merchantPublicKey: hexToBytes(input.paymentPubkeyHex),
+    ephemeralPrivateKey: new Uint8Array(Array.from({ length: 32 }, (_, index) => index + 1)),
     nonce: new Uint8Array(Array.from({ length: 12 }, (_, index) => 160 + index)),
     payload: { amount: input.amount, timestamp: 1770000000000n, coins: [new Uint8Array(64).fill(input.coinFill ?? 7)], id: input.payloadId ?? input.paymentId },
-  }).envelopeBytes;
+  });
   return `0x${[compactEncode(5), "00", "00", "00".repeat(64), "00".repeat(32), "02", "00".repeat(8), "03", "00".repeat(32), "04", "00".repeat(32), "08", compactEncode(envelope.length), bytesToHex(envelope)].join("")}`;
 }

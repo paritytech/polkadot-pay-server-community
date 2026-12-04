@@ -5,7 +5,7 @@ import { DEV_PHRASE } from "@polkadot-labs/hdkd-helpers";
 
 import { seal } from "../src/lib/crypto.ts";
 import type { Database } from "../src/db/client.ts";
-import { COIN_SECRET_BYTES } from "../src/modules/payments/v1/wire/codec.ts";
+import { COIN_SECRET_BYTES } from "@parity/polkadot-pay";
 import {
   findPaymentByIdAnyMerchant,
   insertPayment,

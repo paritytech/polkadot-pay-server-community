@@ -6,10 +6,8 @@ import type { MerchantRecord } from "../../types";
 import { appError } from "../../lib/errors";
 import { logger } from "../../lib/logger";
 import { seal } from "../../lib/crypto";
-import { buildPaymentProcessorDeeplink, MAX_AMOUNT, normalizeAmount } from "./v1/deeplink";
+import { AmountError, buildChequeDeeplink, generatePaymentKeypair, MAX_AMOUNT, parseAmount, topicHex } from "@parity/polkadot-pay";
 import { paymentId } from "../../lib/ids";
-import { generatePaymentKeypair } from "./v1/keys";
-import { topicHex } from "./v1/topic";
 import type { Database } from "../../db/client";
 import { withTransaction } from "../../db/client";
 import { toPaymentPublic } from "./payments.public";
@@ -68,17 +66,32 @@ function normalizeCreateInput(input: CreatePaymentInput): {
   amount: string; currency: "CASH"; description: string | null; reference: string | null;
   metadata: string; display_name: string | null; expires_in: number;
 } {
-  let amount: string;
-  try { amount = normalizeAmount(input.amount); } catch {
-    throw appError(400, "invalid_request_error", "invalid_amount", "Amount must be a decimal with up to two places.", "amount");
-  }
-  if (Number(amount) <= 0) throw appError(400, "invalid_request_error", "invalid_amount", "Amount must be greater than zero.", "amount");
-  if (Number(amount) > MAX_AMOUNT) throw appError(400, "invalid_request_error", "amount_too_large", `Amount must be ${MAX_AMOUNT.toFixed(2)} or less.`, "amount");
+  const amount = createAmount(input.amount);
   const currency = input.currency ?? "CASH";
   if (currency !== "CASH") throw appError(400, "invalid_request_error", "unsupported_currency", "Only CASH currency is supported in v1.", "currency");
   return { amount, currency, description: input.description ?? null, reference: input.reference ?? null,
     metadata: metadataString(input.metadata), display_name: input.display_name?.trim() || null,
     expires_in: normalizeExpiresIn(input.expires_in) };
+}
+
+function createAmount(input: string): string {
+  try {
+    return parseAmount(input.trim());
+  } catch (error) {
+    if (!(error instanceof AmountError)) throw error;
+    switch (error.reason) {
+      case "format":
+        throw appError(400, "invalid_request_error", "invalid_amount", "Amount must be a decimal with up to two places.", "amount");
+      case "zero":
+        throw appError(400, "invalid_request_error", "invalid_amount", "Amount must be greater than zero.", "amount");
+      case "too_large":
+        throw appError(400, "invalid_request_error", "amount_too_large", `Amount must be ${MAX_AMOUNT.toFixed(2)} or less.`, "amount");
+      default: {
+        const _exhaustive: never = error.reason;
+        throw error;
+      }
+    }
+  }
 }
 
 function coinSecretBytes(coins: Uint8Array[]): Uint8Array {
@@ -122,7 +135,7 @@ export class PaymentsService {
     const now = Date.now();
     const id = paymentId();
     const keypair = generatePaymentKeypair();
-    const deeplink = buildPaymentProcessorDeeplink({ id, amount: normalized.amount, publicKey: keypair.publicKey, name: normalized.display_name ?? merchant.name });
+    const deeplink = buildChequeDeeplink({ id, amount: normalized.amount, publicKey: keypair.publicKey, name: normalized.display_name ?? merchant.name });
     const row: PaymentRecord = { id, merchant_id: merchant.id, status: "pending", amount: normalized.amount, currency: normalized.currency,
       description: normalized.description, reference: normalized.reference, metadata: normalized.metadata, display_name: normalized.display_name,
       idempotency_key: idempotencyKey ?? null, topic_hex: topicHex(id), deeplink, privkey_enc: seal(keypair.privateKey),

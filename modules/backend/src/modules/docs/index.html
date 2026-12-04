@@ -627,7 +627,7 @@ app.listen(3000);</code></pre>
                     <td>
                       Required string, trimmed before validation. Unsigned decimal digits with an optional decimal point and
                       one or two fractional digits — signs, exponent notation, and more than two fractional digits are
-                      rejected, never rounded. Accepted values render as <code>Number(amount).toFixed(2)</code>, so
+                      rejected, never rounded. Accepted values render with exactly two decimals and no leading zeros, so
                       <code>"12"</code> becomes <code>"12.00"</code>. Must be greater than zero and at most
                       <code>10000.00</code>.
                     </td>
