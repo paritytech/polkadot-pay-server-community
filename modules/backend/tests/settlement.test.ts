@@ -18,7 +18,7 @@ import {
   updatePaymentCompletion,
 } from "../src/modules/payments/payments.repo.ts";
 import type { PaymentRecord } from "../src/modules/payments/payments.types.ts";
-import type { CoinDisposition, CoinFinality, CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
+import type { CoinFinality, CoinSnapshot, CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
 import { splitSealedCoins } from "../src/modules/settlement/settlement.coins.ts";
 import { deriveSettlementAddress } from "../src/modules/settlement/settlement.mnemonic.ts";
 import { createSettlementWorker } from "../src/modules/settlement/settlement.worker.ts";
@@ -62,7 +62,8 @@ interface FakeChainOptions {
   includedHold?: Promise<void>;
   includedHoldFor?: (coinSecret: Uint8Array) => Promise<void> | undefined;
   captureHooks?: (hooks: TransferCoinHooks, txHash: string) => void;
-  dispositionFor?: (coinSecret: Uint8Array) => CoinDisposition;
+  dispositionFor?: (coinSecret: Uint8Array) => "source" | "purse" | "missing";
+  planksFor?: (coinSecret: Uint8Array, at: "best" | "finalized") => bigint | null;
   dispositionHold?: Promise<void>;
   finalityFor?: (coinSecret: Uint8Array) => CoinFinality;
 }
@@ -174,12 +175,21 @@ class FakeSettlementChain implements SettlementChain {
     return deferred.promise;
   }
 
-  async coinDisposition(coinSecret: Uint8Array): Promise<CoinDisposition> {
-    const index = this.coinDispositionCalls;
-    this.coinDispositionCalls += 1;
-    this.dispositionCalledDeferreds[index]?.resolve();
-    if (this.options.dispositionHold) await this.options.dispositionHold;
-    return this.options.dispositionFor?.(coinSecret) ?? "source";
+  async readCoins(secrets: readonly Uint8Array[], at: "best" | "finalized" = "best"): Promise<CoinSnapshot> {
+    if (at === "best") {
+      const index = this.coinDispositionCalls++;
+      this.dispositionCalledDeferreds[index]?.resolve();
+      if (this.options.dispositionHold) await this.options.dispositionHold;
+    }
+    return {
+      decimals: 6,
+      coins: secrets.map((secret) => {
+        const disposition = at === "finalized" ? "purse" : this.options.dispositionFor?.(secret) ?? "source";
+        if (disposition === "missing") return { disposition };
+        const planks = this.options.planksFor ? this.options.planksFor(secret, at) : 20_000_000n;
+        return { disposition, planks };
+      }),
+    };
   }
 
   async coinFinality(coinSecret: Uint8Array): Promise<CoinFinality> {
@@ -291,6 +301,53 @@ describe("splitSealedCoins", () => {
 });
 
 describe("SettlementWorker state machine", () => {
+  it.each([
+    ["underpayment", 999_999n, "failed", "Coins worth 0.999999, payment needs 1.00", 0],
+    ["exact payment", 1_000_000n, "settled", null, 1],
+    ["overpayment", 1_000_001n, "settled", null, 1],
+    ["foreign Coinage instance", null, "failed", "Payment includes funds in an unsupported currency", 0],
+  ] as const)("validates %s before submitting a transfer", async (_case, planks, status, error, calls) => {
+    const db = await createTestDatabase("settle_coin_value");
+    const { merchant } = await seedMerchantWithKey(db);
+    const payment = await insertCompletedPayment(db, merchant.id, seal(makeCoinSecret(7)), 1, "1.00");
+    const chain = new FakeSettlementChain({ planksFor: () => planks });
+    const emitted: string[] = [];
+    const worker = createSettlementWorker(db, {
+      queue: inlineQueue(db, chain, 5, async (_id, type) => { emitted.push(type); }),
+      leaseMs: 60_000,
+    });
+    await worker.tick();
+    await worker.tick();
+
+    const updated = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(updated?.status).toBe(status);
+    expect(updated?.claim_last_error).toBe(error);
+    expect(updated?.claim_attempts).toBe(status === "failed" ? 1 : 0);
+    expect(chain.callCount).toBe(calls);
+    expect(emitted).toEqual(status === "failed"
+      ? ["payment.settling", "payment.failed"]
+      : ["payment.settling", "payment.confirming", "payment.settled"]);
+  });
+
+  it("does not settle when the finalized purse value is below the amount checked before claiming", async () => {
+    const db = await createTestDatabase("settle_finalized_value");
+    const { merchant } = await seedMerchantWithKey(db);
+    const payment = await insertCompletedPayment(db, merchant.id, seal(makeCoinSecret(7)), 1, "1.00");
+    const chain = new FakeSettlementChain({ planksFor: (_coin, at) => at === "best" ? 1_000_000n : 500_000n });
+    const emitted: string[] = [];
+    const worker = createSettlementWorker(db, {
+      queue: inlineQueue(db, chain, 5, async (_id, type) => { emitted.push(type); }),
+      leaseMs: 60_000,
+    });
+    await worker.tick();
+
+    const updated = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(updated?.status).toBe("failed");
+    expect(updated?.claim_last_error).toBe("Coins worth 0.50, payment needs 1.00");
+    expect(chain.callCount).toBe(1);
+    expect(emitted).toEqual(["payment.settling", "payment.confirming", "payment.failed"]);
+  });
+
   it("transfers all coins and marks a completed payment as claimed with the last tx hash", async () => {
     const db = await createTestDatabase("settle_happy");
     const { merchant } = await seedMerchantWithKey(db);
@@ -373,6 +430,7 @@ describe("SettlementWorker state machine", () => {
 
     const chain = new FakeSettlementChain({
       dispositionFor: (coin) => (coin[0] === coinA[0] ? "purse" : "source"),
+      planksFor: (coin) => coin[0] === coinA[0] ? 10_000_000n : 2_500_000n,
     });
     const worker = createSettlementWorker(db, { queue: inlineQueue(db, chain, 5), leaseMs: 60_000 });
     await worker.tick();
@@ -1018,6 +1076,8 @@ describe("SettlementWorker state machine", () => {
     const firstA = Promise.withResolvers<void>();
     let failB = true;
     const chain = new FakeSettlementChain({
+      planksFor: () => 5_000_000n,
+      dispositionFor: (coin) => coin[0] === coinA[0] && !failB ? "purse" : "source",
       failWithFor: (coin) => {
         if (coin[0] === coinB[0] && failB) {
           failB = false;

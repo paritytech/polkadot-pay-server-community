@@ -396,13 +396,14 @@ export async function reopenConfirmingPayment(db: Database, paymentId: string, e
   return result.count === 1;
 }
 
-export async function failPaymentSettlement(db: Database, paymentId: string, error: string): Promise<void> {
-  await db.execute(
+export async function failPaymentSettlement(db: Database, paymentId: string, error: string): Promise<boolean> {
+  const result = await db.execute(
     `UPDATE payments SET status = 'failed', settling_since = NULL, completed_at = $3,
        claim_attempts = claim_attempts + 1, claim_last_error = $2
      WHERE id = $1 AND status IN ('settling','confirming')`,
     [paymentId, error, Date.now()],
   );
+  return result.count === 1;
 }
 
 /**
