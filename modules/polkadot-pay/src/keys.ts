@@ -7,8 +7,8 @@ export const X25519_KEY_BYTES = 32;
 
 /**
  * Per-payment X25519 keypair. The raw 32-byte public key (RFC 7748
- * u-coordinate, no prefix) goes in the deeplink `key=`; the Polkadot App
- * rejects any other shape since PR #973.
+ * u-coordinate, no prefix) goes in the link's `key=`; the Polkadot App rejects
+ * any other shape since App PR #973.
  */
 export interface PaymentKeypair {
   readonly privateKey: Uint8Array;

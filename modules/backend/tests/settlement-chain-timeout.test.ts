@@ -5,7 +5,7 @@ import { InvalidTxError } from "polkadot-api";
 import type { Observable } from "rxjs";
 import { Subject } from "rxjs";
 
-import { COIN_SECRET_BYTES } from "../src/modules/payments/v1/wire/codec.ts";
+import { COIN_SECRET_BYTES } from "@parity/polkadot-pay";
 import { blake2_256 } from "../src/modules/settlement/coinage/scale.ts";
 
 type WatchEvent =

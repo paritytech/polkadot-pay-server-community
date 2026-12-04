@@ -2,9 +2,8 @@
 // @paritytech
 
 /**
- * ECIES decryption for the Coinage "cheque" receiver. Shared wire contract with
- * the Polkadot App sender (one-time-use `CommunicationEncryption`, X25519 since
- * App PR #973) and terminal-community `lib/payments/coinage/ecies.ts`:
+ * The cheque's encryption, shared with the Polkadot App sender (one-time-use
+ * `CommunicationEncryption`, X25519 since App PR #973):
  *
  *   shared_secret = X25519(merchantPriv, ephemeralPub)                // 32B, RFC 7748
  *   aead_key      = HKDF-SHA256(IKM=shared_secret, salt=∅, info=∅, L=32)
@@ -16,14 +15,17 @@ import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { randomBytes } from "@noble/hashes/utils.js";
 
-import { X25519_KEY_BYTES } from "../keys.ts";
 import {
   decodePaymentProcessorEncryptedPayloadV1,
   decodePaymentProcessorPaymentDataV1,
+  encodePaymentProcessorEncryptedPayloadV1,
+  encodePaymentProcessorPaymentDataV1,
   type PaymentProcessorEncryptedPayloadV1,
   type PaymentProcessorPaymentDataV1,
-} from "./codec.ts";
+} from "./codec.js";
+import { X25519_KEY_BYTES } from "./keys.js";
 
 export const NONCE_BYTES = 12;
 export const TAG_BYTES = 16;
@@ -72,8 +74,8 @@ export function decryptAeadBlob(aeadKey: Uint8Array, blob: Uint8Array): Uint8Arr
 }
 
 /**
- * End-to-end: SCALE-decode the envelope, X25519 against the merchant key,
- * ChaCha20-Poly1305 open, SCALE-decode the payload.
+ * Merchant side, end to end: SCALE-decode the envelope, X25519 against the
+ * payment's private key, ChaCha20-Poly1305 open, SCALE-decode the payload.
  */
 export function decryptStatementData(
   merchantPrivKey: Uint8Array,
@@ -87,6 +89,38 @@ export function decryptStatementData(
   const plaintext = decryptAeadBlob(aeadKey, envelope.encryptedData);
   const payload = decodePaymentProcessorPaymentDataV1(plaintext);
   return { envelope, payload };
+}
+
+export interface EncryptPaymentDataParams {
+  /** The payment's raw 32-byte X25519 public key, from the link's `key=`. */
+  merchantPublicKey: Uint8Array;
+  payload: PaymentProcessorPaymentDataV1;
+  /** Fresh per cheque unless pinned by a test vector. */
+  ephemeralPrivateKey?: Uint8Array;
+  /** Fresh per cheque unless pinned by a test vector. */
+  nonce?: Uint8Array;
+}
+
+/**
+ * Payer side: the statement `data` the App publishes for a cheque. Test payers
+ * use it; a merchant never encrypts.
+ */
+export function encryptPaymentData(params: EncryptPaymentDataParams): Uint8Array {
+  const ephemeralPrivateKey = params.ephemeralPrivateKey ?? x25519.utils.randomSecretKey();
+  const nonce = params.nonce ?? randomBytes(NONCE_BYTES);
+  if (nonce.length !== NONCE_BYTES) {
+    throw new EciesError(`nonce must be ${NONCE_BYTES} bytes (got ${nonce.length})`);
+  }
+  const aeadKey = deriveAeadKey(ephemeralPrivateKey, params.merchantPublicKey);
+  const plaintext = encodePaymentProcessorPaymentDataV1(params.payload);
+  const sealed = chacha20poly1305(aeadKey, nonce).encrypt(plaintext);
+  const encryptedData = new Uint8Array(NONCE_BYTES + sealed.length);
+  encryptedData.set(nonce, 0);
+  encryptedData.set(sealed, NONCE_BYTES);
+  return encodePaymentProcessorEncryptedPayloadV1({
+    encryptedData,
+    ephemeralPublicKey: x25519.getPublicKey(ephemeralPrivateKey),
+  });
 }
 
 export class EciesError extends Error {

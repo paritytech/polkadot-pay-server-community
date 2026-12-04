@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'modules/backend/**'
+      - 'modules/bun.lock'
       - '.github/workflows/deploy-gh-pages.yml'
   workflow_dispatch:
 

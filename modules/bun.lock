@@ -3,12 +3,17 @@
   "configVersion": 1,
   "workspaces": {
     "": {
+      "name": "polkadot-pay-modules",
+    },
+    "backend": {
       "name": "@parity/payment-processor-api",
+      "version": "0.1.0",
       "dependencies": {
         "@hono/zod-openapi": "^1.1.5",
         "@noble/ciphers": "^2.2.0",
         "@noble/curves": "^2.2.0",
         "@noble/hashes": "^2.2.0",
+        "@parity/polkadot-pay": "workspace:*",
         "@polkadot-api/metadata-builders": "0.14.3",
         "@polkadot-api/substrate-bindings": "0.20.3",
         "@polkadot-labs/hdkd": "^0.0.29",
@@ -22,13 +27,26 @@
         "polkadot-api": "^2.2.0",
         "postgres": "^3.4.9",
         "qrcode": "^1.5.4",
-        "scale-ts": "^1.6.0",
         "zod": "^4.1.5",
       },
       "devDependencies": {
         "@types/bun": "^1.3.2",
         "@types/qrcode": "^1.5.5",
         "drizzle-kit": "^0.31.10",
+        "typescript": "^5.9.2",
+      },
+    },
+    "polkadot-pay": {
+      "name": "@parity/polkadot-pay",
+      "version": "0.1.0",
+      "dependencies": {
+        "@noble/ciphers": "^2.2.0",
+        "@noble/curves": "^2.2.0",
+        "@noble/hashes": "^2.2.0",
+        "scale-ts": "^1.6.0",
+      },
+      "devDependencies": {
+        "@types/bun": "^1.3.2",
         "typescript": "^5.9.2",
       },
     },
@@ -123,6 +141,10 @@
     "@noble/curves": ["@noble/curves@2.2.0", "", { "dependencies": { "@noble/hashes": "2.2.0" } }, "sha512-T/BoHgFXirb0ENSPBquzX0rcjXeM6Lo892a2jlYJkqk83LqZx0l1Of7DzlKJ6jkpvMrkHSnAcgb5JegL8SeIkQ=="],
 
     "@noble/hashes": ["@noble/hashes@2.2.0", "", {}, "sha512-IYqDGiTXab6FniAgnSdZwgWbomxpy9FtYvLKs7wCUs2a8RkITG+DFGO1DM9cr+E3/RgADRpFjrKVaJ1z6sjtEg=="],
+
+    "@parity/payment-processor-api": ["@parity/payment-processor-api@workspace:backend"],
+
+    "@parity/polkadot-pay": ["@parity/polkadot-pay@workspace:polkadot-pay"],
 
     "@pinojs/redact": ["@pinojs/redact@0.4.0", "", {}, "sha512-k2ENnmBugE/rzQfEcdWHcCY+/FM3VLzH9cYEsbdsoqrvzAKRhUZeRNhAZvB8OitQJ1TBed3yqWtdjzS6wJKBwg=="],
 

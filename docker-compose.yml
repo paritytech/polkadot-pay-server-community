@@ -29,9 +29,9 @@ services:
 
   backend:
     build:
-      context: ./modules/backend
-      dockerfile: Dockerfile
-    working_dir: /app
+      context: ./modules
+      dockerfile: backend/Dockerfile
+    working_dir: /app/backend
     environment:
       NODE_ENV: development
       PORT: 8788
@@ -48,7 +48,11 @@ services:
     ports:
       - "${BACKEND_PORT:-8788}:8788"
     volumes:
-      - ./modules/backend:/app
+      - ./modules/package.json:/app/package.json:ro
+      - ./modules/bun.lock:/app/bun.lock:ro
+      - ./modules/bunfig.toml:/app/bunfig.toml:ro
+      - ./modules/backend:/app/backend
+      - ./modules/polkadot-pay:/app/polkadot-pay:ro
       - backend-node-modules:/app/node_modules
     depends_on:
       postgres:

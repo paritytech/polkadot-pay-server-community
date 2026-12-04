@@ -1,0 +1,24 @@
+# Build context is modules/, the Bun workspace holding the server and @parity/polkadot-pay.
+# Exclude everything by default
+*
+
+# Workspace manifests
+!package.json
+!bun.lock
+!bunfig.toml
+
+# Server manifests, source, migrations, tests, CLI
+!backend/package.json
+!backend/drizzle.config.ts
+!backend/tsconfig.json
+!backend/src/
+!backend/tests/
+!backend/cli/
+
+# Allow .env.example only (exclude .env and .env.* variants)
+!backend/.env.example
+
+# The cheque-format package the server depends on
+!polkadot-pay/package.json
+!polkadot-pay/src/
+!polkadot-pay/vectors/
