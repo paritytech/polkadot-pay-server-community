@@ -23,8 +23,8 @@ import type { CreatePaymentInput, ListPaymentsInput, PaymentPublic, PaymentRecor
 const log = logger.child({ component: "payments_service" });
 
 const DEFAULT_EXPIRES_IN_SECONDS = 900;
-const MIN_EXPIRES_IN_SECONDS = 60;
-const MAX_EXPIRES_IN_SECONDS = 86_400;
+export const MIN_EXPIRES_IN_SECONDS = 60;
+export const MAX_EXPIRES_IN_SECONDS = 86_400;
 const MAX_METADATA_BYTES = 4 * 1024;
 
 export type PaymentEventType =
