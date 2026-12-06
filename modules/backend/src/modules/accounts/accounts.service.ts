@@ -4,6 +4,11 @@ import { appError } from "../../lib/errors.ts";
 import { apiKeyId, merchantId } from "../../lib/ids.ts";
 import { sha256Hex } from "../../lib/crypto.ts";
 import { withTransaction, type Database } from "../../db/client.ts";
+import { config } from "../../env.ts";
+import { MAX_AMOUNT } from "../payments/v1/deeplink.ts";
+import { MAX_EXPIRES_IN_SECONDS, MIN_EXPIRES_IN_SECONDS } from "../payments/payments.service.ts";
+import type { z } from "@hono/zod-openapi";
+import type { serverCapabilitiesSchema } from "./accounts.schema.ts";
 import {
   countActiveApiKeys,
   createApiKeyRecord,
@@ -20,6 +25,19 @@ export type MerchantResponse = {
   name: string;
   created_at: string;
 };
+
+export type ServerCapabilities = z.infer<typeof serverCapabilitiesSchema>;
+export type AccountResponse = MerchantResponse & { server: ServerCapabilities };
+
+function serverCapabilities(): ServerCapabilities {
+  return {
+    network: config.network.key,
+    settlement_enabled: config.operatorMnemonic !== undefined,
+    max_amount: MAX_AMOUNT.toFixed(2),
+    min_expires_in: MIN_EXPIRES_IN_SECONDS,
+    max_expires_in: MAX_EXPIRES_IN_SECONDS,
+  };
+}
 
 export type ApiKeyResponse = {
   id: string;
@@ -95,7 +113,7 @@ export async function createAccount(
   };
 }
 
-export async function getAccount(db: Database, merchantIdValue: string): Promise<MerchantResponse> {
+export async function getAccount(db: Database, merchantIdValue: string): Promise<AccountResponse> {
   const merchant = await getMerchant(db, merchantIdValue);
   if (!merchant) {
     throw appError(404, "not_found_error", "account_not_found", "Account not found.");
@@ -105,13 +123,14 @@ export async function getAccount(db: Database, merchantIdValue: string): Promise
     id: merchant.id,
     name: merchant.name,
     created_at: new Date(merchant.created_at).toISOString(),
+    server: serverCapabilities(),
   };
 }
 
 export async function updateAccount(
   db: Database,
   input: { merchantId: string; name: string },
-): Promise<MerchantResponse> {
+): Promise<AccountResponse> {
   await updateMerchantName(db, input.merchantId, input.name);
   const merchant = await getMerchant(db, input.merchantId);
   if (!merchant) {
@@ -122,6 +141,7 @@ export async function updateAccount(
     id: merchant.id,
     name: merchant.name,
     created_at: new Date(merchant.created_at).toISOString(),
+    server: serverCapabilities(),
   };
 }
 
