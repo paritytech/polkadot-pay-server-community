@@ -3,8 +3,8 @@
 /**
  * Scripted payer for end-to-end tests (Paseo Next V2).
  *
- *   bun e2e/payer/pay.ts wallet          # wallet coins, and empty slot addresses to fund
- *   bun e2e/payer/pay.ts pay '<link>'    # pay a polkadotapp://pay/cheque link
+ *   bun e2e/payer/pay.ts wallet          # spendable coins, too-old coins, and empty slots
+ *   bun e2e/payer/pay.ts pay '<link>'    # pay with coins that can still move twice
  *
  * Environment:
  *   PAYER_MNEMONIC      wallet whose coins live at //payer//coin//<slot> (test networks only)
@@ -17,6 +17,8 @@ import { ss58Address } from "@polkadot-labs/hdkd-helpers";
 
 import {
   COINAGE_INSTANCE,
+  type Keypair,
+  MAXIMUM_COIN_AGE,
   PEOPLE_RPC_URL,
   PeopleChain,
   WALLET_SLOTS,
@@ -48,20 +50,33 @@ async function walletCoins(chain: PeopleChain, mnemonic: string) {
       return { slot, keypair, address, coin: await chain.coinAt(address) };
     }),
   );
-  const coins = slots.flatMap((entry) =>
-    entry.coin && entry.coin.instance === COINAGE_INSTANCE ? [{ ...entry, cents: coinCents(entry.coin.exponent) }] : [],
-  );
-  return { coins, empty: slots.filter((entry) => !entry.coin).map((entry) => entry.address) };
+  type WalletCoin = { slot: number; keypair: Keypair; address: string; cents: bigint; age: number };
+  const coins: WalletCoin[] = [];
+  const tooOldCoins: WalletCoin[] = [];
+  const empty = [];
+  for (const { slot, keypair, address, coin } of slots) {
+    if (!coin) {
+      empty.push(address);
+    } else if (coin.instance === COINAGE_INSTANCE) {
+      // Leave one transfer for the server to collect the coin.
+      const bucket = coin.age + 1 < MAXIMUM_COIN_AGE ? coins : tooOldCoins;
+      bucket.push({ slot, keypair, address, cents: coinCents(coin.exponent), age: coin.age });
+    }
+  }
+  return { coins, tooOldCoins, empty };
 }
 
 async function showWallet(): Promise<void> {
   const chain = new PeopleChain();
   try {
-    const { coins, empty } = await walletCoins(chain, env("PAYER_MNEMONIC"));
+    const { coins, tooOldCoins, empty } = await walletCoins(chain, env("PAYER_MNEMONIC"));
     const total = coins.reduce((sum, coin) => sum + coin.cents, 0n);
+    const showCoin = ({ slot, address, cents, age }: (typeof coins)[number]) =>
+      ({ slot, address, value: dollars(cents), age });
     console.log(JSON.stringify({
       total: dollars(total),
-      coins: coins.map((coin) => ({ slot: coin.slot, address: coin.address, value: dollars(coin.cents) })),
+      coins: coins.map(showCoin),
+      tooOldCoins: tooOldCoins.map(showCoin),
       emptySlots: empty,
     }, null, 2));
   } finally {
@@ -78,7 +93,7 @@ async function pay(link: string): Promise<void> {
     const spend = selectCoins(coins, cheque.cents);
     if (!spend) {
       const total = coins.reduce((sum, coin) => sum + coin.cents, 0n);
-      throw new Error(`wallet holds ${dollars(total)}, payment needs ${dollars(cheque.cents)}`);
+      throw new Error(`wallet holds ${dollars(total)} in spendable coins, payment needs ${dollars(cheque.cents)}`);
     }
     const paid = spend.reduce((sum, coin) => sum + coin.cents, 0n);
     console.error(`paying ${dollars(cheque.cents)} for ${cheque.id} with ${spend.length} coin(s) worth ${dollars(paid)}`);

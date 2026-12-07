@@ -33,6 +33,8 @@ export const PEOPLE_RPC_URL = "wss://paseo-people-next-system-rpc.polkadot.io";
 export const WALLET_SLOTS = 64;
 /** The payer's Coinage instance (pUSD on Paseo Next V2). Its `asset_unit` is one cent. */
 export const COINAGE_INSTANCE = 0;
+// paritytech/individuality-community: runtimes/next-people-paseo/src/people.rs (`MaximumAge = ConstU16<16>`).
+export const MAXIMUM_COIN_AGE = 16;
 
 const ED25519_ORDER = 2n ** 252n + 27742317777372353535851937790883648493n;
 const toHex = (bytes: Uint8Array): string => "0x" + Buffer.from(bytes).toString("hex");
@@ -129,11 +131,11 @@ export class PeopleChain {
     return this.client.getUnsafeApi();
   }
 
-  async coinAt(address: string): Promise<{ instance: number; exponent: number } | null> {
+  async coinAt(address: string): Promise<{ instance: number; exponent: number; age: number } | null> {
     const coin = (await this.api.query.Coinage.CoinsByOwner.getValue(address, { at: "best" })) as
-      | { instance_id: number; value: number }
+      | { instance_id: number; value: number; age: number }
       | undefined;
-    return coin ? { instance: Number(coin.instance_id), exponent: Number(coin.value) } : null;
+    return coin ? { instance: Number(coin.instance_id), exponent: Number(coin.value), age: Number(coin.age) } : null;
   }
 
   /** Moves the coin owned by `owner` to `to` (fee-free v5 general transaction) and waits for best-block inclusion. */
