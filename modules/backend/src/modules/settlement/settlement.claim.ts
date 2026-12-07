@@ -88,6 +88,26 @@ function createTransitionQueue(): TransitionQueue {
   };
 }
 
+async function failClaim(
+  deps: ClaimDeps,
+  payment: PaymentRecord,
+  message: string,
+  reason: string,
+  err?: unknown,
+): Promise<void> {
+  await failPaymentSettlement(deps.db, payment.id, message);
+  await emitSettlementEvent(deps, payment.id, "payment.failed");
+  log.error({
+    event: "settlement_claim_failed",
+    paymentId: payment.id,
+    attempt: payment.claim_attempts + 1,
+    maxAttempts: deps.maxAttempts,
+    reason,
+    message,
+    err,
+  });
+}
+
 async function retryOrFail(
   deps: ClaimDeps,
   payment: PaymentRecord,
@@ -97,16 +117,7 @@ async function retryOrFail(
 ): Promise<void> {
   const attempt = payment.claim_attempts + 1;
   if (attempt >= deps.maxAttempts) {
-    await failPaymentSettlement(deps.db, payment.id, message);
-    await emitSettlementEvent(deps, payment.id, "payment.failed");
-    log.error({
-      event: "settlement_claim_failed",
-      paymentId: payment.id,
-      attempt,
-      maxAttempts: deps.maxAttempts,
-      reason,
-      err,
-    });
+    await failClaim(deps, payment, message, reason, err);
   } else {
     await releasePaymentSettlement(deps.db, payment.id, message);
     log.warn({
@@ -132,15 +143,7 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
   }
   const attempt = payment.claim_attempts + 1;
   if (!payment.coins_enc) {
-    await failPaymentSettlement(db, payment.id, "no coins to settle");
-    await emitSettlementEvent(deps, payment.id, "payment.failed");
-    log.error({
-      event: "settlement_claim_failed",
-      paymentId: payment.id,
-      attempt,
-      maxAttempts: deps.maxAttempts,
-      reason: "coins_missing",
-    });
+    await failClaim(deps, payment, "no coins to settle", "coins_missing");
     return;
   }
 
@@ -169,20 +172,34 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
 
     try {
       const detectDeadline = Date.now() + (deps.coinDetectWindowMs ?? 30_000);
-      let dispositions = await Promise.all(
-        coinsToTransfer.map(async (coin) => ({ coin, disposition: await chain.coinDisposition(coin) })),
-      );
-      while (dispositions.some((entry) => entry.disposition === "missing") && Date.now() < detectDeadline) {
+      const inspect = async (coin: Uint8Array) => ({ coin, disposition: await chain.coinDisposition(coin) });
+      let dispositions = await Promise.all(coinsToTransfer.map(inspect));
+      const missing: typeof dispositions = [];
+      while (true) {
+        missing.length = 0;
+        let expiredAges: number[] | undefined;
+        for (const entry of dispositions) {
+          const { disposition } = entry;
+          if (disposition.type === "missing") missing.push(entry);
+          if (disposition.type === "source" && disposition.age >= chain.coinMaximumAge) {
+            (expiredAges ??= []).push(disposition.age);
+          }
+        }
+        if (expiredAges) {
+          await failClaim(
+            deps,
+            payment,
+            `coins_too_old: coin ages ${expiredAges.join(", ")} (maximum age ${chain.coinMaximumAge})`,
+            "coins_too_old",
+          );
+          return;
+        }
+        if (missing.length === 0 || Date.now() >= detectDeadline) break;
         await delay(deps.coinDetectPollMs ?? 3_000);
         dispositions = await Promise.all(
-          dispositions.map(async (entry) =>
-            entry.disposition === "missing"
-              ? { coin: entry.coin, disposition: await chain.coinDisposition(entry.coin) }
-              : entry,
-          ),
+          dispositions.map((entry) => entry.disposition.type === "missing" ? inspect(entry.coin) : entry),
         );
       }
-      const missing = dispositions.filter((entry) => entry.disposition === "missing");
       if (missing.length > 0) {
         log.warn({
           event: "settlement_claim_coins_not_detected",
@@ -196,10 +213,10 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
         );
       }
       for (const entry of dispositions) {
-        if (entry.disposition !== "purse") continue;
+        if (entry.disposition.type !== "purse") continue;
         await recordIncludedPaymentCoin(db, payment.id, chain.coinAddress(entry.coin), RECONCILED_COIN_MARKER);
       }
-      const transferable = dispositions.filter((entry) => entry.disposition === "source").map((entry) => entry.coin);
+      const transferable = dispositions.filter((entry) => entry.disposition.type === "source").map((entry) => entry.coin);
       const stale = await findPaymentByIdAnyMerchant(db, payment.id);
       if (!stale || (stale.status !== "settling" && stale.status !== "confirming")) {
         log.error({

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from "bun:test";
+import { InvalidTxError } from "polkadot-api";
 import type { Observable } from "rxjs";
 import { Subject } from "rxjs";
 
@@ -89,6 +90,7 @@ function installFakes(): Fakes {
   mock.module("polkadot-api", () => ({
     createClient: () => fakeClient,
     Enum: (name: string) => ({ kind: name }),
+    InvalidTxError,
   }));
 
   mock.module("polkadot-api/ws", () => ({
@@ -151,6 +153,7 @@ async function startTransfer(hooks?: {
     rpcUrl: "ws://fake",
     mnemonic: MNEMONIC,
     accountPath: ACCOUNT_PATH,
+    coinMaximumAge: 16,
     inclusionTimeoutMs: INCLUSION_TIMEOUT_MS,
   });
   const result = chain.transferCoin(COIN, hooks);
@@ -201,12 +204,39 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
     await Promise.resolve();
     expect(fakes.presenceCalls()).toBe(0);
   });
+
+  it.each([
+    [35, "NoCoin"],
+    [36, "CoinTooOld"],
+    [255, "Invalid / Custom"],
+  ])("reports Coinage rejection %i as %s", async (code, name) => {
+    const { result, subject } = await startTransfer();
+
+    subject.error(new InvalidTxError({ type: "Invalid", value: { type: "Custom", value: code } }));
+
+    await expect(result).rejects.toThrow(`coin transfer rejected: ${name} (${code})`);
+  });
+
+  it("reads the source coin's age at the best block", async () => {
+    fakes.setCoinPresence({ age: 16 });
+    const chain = createSettlementChain({
+      rpcUrl: "ws://fake",
+      mnemonic: MNEMONIC,
+      accountPath: ACCOUNT_PATH,
+      coinMaximumAge: 16,
+    });
+
+    expect(await chain.coinDisposition(COIN)).toEqual({ type: "source", age: 16 });
+    expect(fakes.lastPresenceOptions()).toEqual({ at: "best" });
+    await chain.close();
+  });
   it("queries coin presence at the best block instead of waiting for finality", async () => {
     fakes.setCoinPresence({ owner: "ready" });
     const chain = createSettlementChain({
       rpcUrl: "ws://fake",
       mnemonic: MNEMONIC,
       accountPath: ACCOUNT_PATH,
+      coinMaximumAge: 16,
       inclusionTimeoutMs: INCLUSION_TIMEOUT_MS,
     });
 

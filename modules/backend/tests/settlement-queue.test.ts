@@ -86,6 +86,7 @@ interface FakeChainOptions {
 }
 
 class FakeSettlementChain implements SettlementChain {
+  readonly coinMaximumAge = 16;
   readonly destinationAddress = DESTINATION_ADDRESS;
   readonly received: Uint8Array[] = [];
   callCount = 0;
@@ -137,8 +138,8 @@ class FakeSettlementChain implements SettlementChain {
     return true;
   }
 
-  async coinDisposition(): Promise<"source"> {
-    return "source";
+  async coinDisposition(): Promise<{ type: "source"; age: number }> {
+    return { type: "source", age: 0 };
   }
 
   async coinFinality(): Promise<"finalized"> {
