@@ -108,6 +108,9 @@ export async function insertEvent(db: Database, row: EventRecord): Promise<void>
   );
 }
 
+/** Channel on which a committed delivery wakes the dispatcher. */
+export const WEBHOOK_DELIVERIES_CHANNEL = "webhook_deliveries";
+
 export async function insertWebhookDelivery(db: Database, row: WebhookDeliveryRecord): Promise<void> {
   await db.execute(
     `INSERT INTO webhook_deliveries (
@@ -127,6 +130,9 @@ export async function insertWebhookDelivery(db: Database, row: WebhookDeliveryRe
       row.created_at,
     ],
   );
+  // Postgres sends a notification only when the surrounding transaction commits, so the dispatcher never wakes for
+  // a delivery it can't see yet, or for one that was rolled back.
+  await db.execute("SELECT pg_notify($1, '')", [WEBHOOK_DELIVERIES_CHANNEL]);
 }
 
 export async function listEvents(

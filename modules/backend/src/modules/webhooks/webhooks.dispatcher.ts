@@ -7,6 +7,7 @@ import {
   markWebhookDeliveryFailed,
   markWebhookDeliveryRetry,
   markWebhookDeliverySuccess,
+  WEBHOOK_DELIVERIES_CHANNEL,
 } from "./webhooks.repo";
 import { signPayload } from "./webhooks.sign";
 
@@ -14,7 +15,9 @@ const RETRY_DELAYS_MS = [0, 30_000, 120_000, 600_000, 3_600_000, 21_600_000, 86_
 
 export class WebhookDispatcher {
   private timer: ReturnType<typeof setInterval> | null = null;
+  private unlisten: (() => Promise<void>) | null = null;
   private running = false;
+  private flushAgain = false;
 
   constructor(
     private readonly db: Database,
@@ -22,32 +25,47 @@ export class WebhookDispatcher {
     private readonly batchSize = 20,
   ) {}
 
-  start(): void {
+  /**
+   * Sends each new delivery as soon as the transaction that queued it commits. The timer is the fallback: it picks
+   * up retries, and anything queued while this process wasn't listening.
+   */
+  async start(): Promise<void> {
     if (this.timer) {
       return;
     }
     this.timer = setInterval(() => {
       void this.flushDue();
     }, this.intervalMs);
+    this.unlisten = await this.db.listen(WEBHOOK_DELIVERIES_CHANNEL, () => {
+      void this.flushDue();
+    });
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    const unlisten = this.unlisten;
+    this.unlisten = null;
+    await unlisten?.();
   }
 
-  async flushDue(now = Date.now()): Promise<void> {
+  async flushDue(now?: number): Promise<void> {
     if (this.running) {
+      // A delivery committed mid-flush may have missed this round's query; run once more when it ends.
+      this.flushAgain = true;
       return;
     }
     this.running = true;
     try {
-      const due = await listDueWebhookDeliveries(this.db, now, this.batchSize);
-      for (const delivery of due) {
-        await this.deliverOne(delivery.id, delivery.endpoint_url, delivery.endpoint_secret_enc, delivery.event_payload, delivery.attempt_count);
-      }
+      do {
+        this.flushAgain = false;
+        const due = await listDueWebhookDeliveries(this.db, now ?? Date.now(), this.batchSize);
+        for (const delivery of due) {
+          await this.deliverOne(delivery.id, delivery.endpoint_url, delivery.endpoint_secret_enc, delivery.event_payload, delivery.attempt_count);
+        }
+      } while (this.flushAgain);
     } finally {
       this.running = false;
     }
