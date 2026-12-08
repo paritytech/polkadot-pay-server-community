@@ -31,6 +31,40 @@ const concat = (...parts: Uint8Array[]): Uint8Array => {
   return out;
 };
 
+type Extension = { identifier: string; type: number; additionalSigned: number };
+type Pipeline = {
+  extensionVersion: number;
+  extensions: Extension[];
+  encode: (typeId: number, value: unknown) => Uint8Array;
+};
+
+/** Decoding the metadata and building its codecs is the costly part; do it once per metadata blob. */
+const pipelines = new WeakMap<Uint8Array, Pipeline>();
+
+function pipelineFor(metadata: Uint8Array): Pipeline {
+  const known = pipelines.get(metadata);
+  if (known) return known;
+  const md = decAnyMetadata(metadata).metadata;
+  if (md.tag !== "v15" && md.tag !== "v16") throw new Error(`unsupported metadata ${md.tag}`);
+  const extrinsic = md.value.extrinsic as unknown as {
+    signedExtensions: Extension[];
+    signedExtensionsByVersion?: [number, number[]][];
+  };
+  const found = (extrinsic.signedExtensionsByVersion ?? []).find(([, indices]) =>
+    indices.some((i) => extrinsic.signedExtensions[i]?.identifier === VERIFY),
+  );
+  if (!found) throw new Error(`runtime has no transaction-extension version with ${VERIFY}`);
+  const [extensionVersion, indices] = found;
+  const dynamic = getDynamicBuilder(getLookupFn(md.value as never));
+  const pipeline: Pipeline = {
+    extensionVersion,
+    extensions: indices.map((i) => extrinsic.signedExtensions[i]!),
+    encode: (typeId, value) => dynamic.buildDefinition(typeId).enc(value as never),
+  };
+  pipelines.set(metadata, pipeline);
+  return pipeline;
+}
+
 /**
  * Build an extrinsic-v5 general transaction authenticated by `VerifyMultiSignature`.
  *
@@ -50,21 +84,7 @@ export function buildGeneralTransaction(
   signer: GeneralTxSigner,
   originValues: Record<string, unknown>,
 ): Uint8Array {
-  const md = decAnyMetadata(ctx.metadata).metadata;
-  if (md.tag !== "v15" && md.tag !== "v16") throw new Error(`unsupported metadata ${md.tag}`);
-  const extrinsic = md.value.extrinsic as unknown as {
-    signedExtensions: { identifier: string; type: number; additionalSigned: number }[];
-    signedExtensionsByVersion?: [number, number[]][];
-  };
-  const pipeline = (extrinsic.signedExtensionsByVersion ?? []).find(([, indices]) =>
-    indices.some((i) => extrinsic.signedExtensions[i]?.identifier === VERIFY),
-  );
-  if (!pipeline) throw new Error(`runtime has no transaction-extension version with ${VERIFY}`);
-  const [extensionVersion, indices] = pipeline;
-  const extensions = indices.map((i) => extrinsic.signedExtensions[i]!);
-
-  const dynamic = getDynamicBuilder(getLookupFn(md.value as never));
-  const encode = (typeId: number, value: unknown): Uint8Array => dynamic.buildDefinition(typeId).enc(value as never);
+  const { extensionVersion, extensions, encode } = pipelineFor(ctx.metadata);
 
   const explicitValue = (id: string): unknown => {
     switch (id) {
