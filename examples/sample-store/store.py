@@ -50,6 +50,12 @@ PRODUCTS = {
     "beans": {"name": "House blend, 250 g", "description": "Whole beans. Brazil and Ethiopia, medium roast.", "cents": 900, "category": "beans", "badge": None},
 }
 
+PRICE_DIVISOR = int(os.environ.get("PRICE_DIVISOR", "1"))
+if PRICE_DIVISOR < 1:
+    sys.exit("PRICE_DIVISOR must be 1 or more.")
+for product in PRODUCTS.values():
+    product["cents"] = max(1, product["cents"] // PRICE_DIVISOR)
+
 PICKUP_OPTIONS = [
     ("asap", "As soon as possible (about 10 minutes)"),
     ("20", "In 20 minutes"),

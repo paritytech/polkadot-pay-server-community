@@ -44,6 +44,7 @@ Open `http://localhost:8800/demo`: the shop on the left, the simulated Polkadot 
 | `WEBHOOK_SECRET` | required | The sidecar's `WEBHOOK_SECRET` |
 | `SIDECAR_URL` | `http://localhost:8790` | Where the sidecar listens. The browser loads the QR image and the simulated phone from here |
 | `PORT` | `8800` | Port of the shop |
+| `PRICE_DIVISOR` | `1` | Divides every price, for testing with a small balance. `100` turns 2.50 into 0.02 |
 | `SIMULATED_APP` | unset | `1` shows the sidecar's simulated phone in `/demo` |
 
 ## Self-check
