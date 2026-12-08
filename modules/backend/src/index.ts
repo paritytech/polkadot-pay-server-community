@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
+import { createSettlementChain } from "@parity/polkadot-pay-engine";
+
 import { createApp } from "./app";
 import { config } from "./env";
 import { openDatabase } from "./db/client";
-import { logger } from "./lib/logger";
+import { engineLogger, logger } from "./lib/logger";
 import { EventsService } from "./modules/events/events.service";
 import { PaymentSubscriptionManager } from "./modules/payments/v1/listener/subscriptions";
 import { PaymentsService } from "./modules/payments/payments.service";
 import { createPaymentSweeper } from "./modules/payments/payments.sweeper";
-import { createSettlementChain } from "./modules/settlement/settlement.chain";
 import { createSettlementQueue } from "./modules/settlement/settlement.queue";
 import { createSettlementWorker } from "./modules/settlement/settlement.worker";
 import { WebhookDispatcher } from "./modules/webhooks/webhooks.dispatcher";
@@ -27,6 +28,7 @@ const settlementChain = config.operatorMnemonic !== undefined
       mnemonic: config.operatorMnemonic,
       accountPath: config.settlement.accountPath,
       coinMaximumAge: config.network.coinMaximumAge,
+      logger: engineLogger,
     })
   : null;
 const settlementQueue = settlementChain !== null

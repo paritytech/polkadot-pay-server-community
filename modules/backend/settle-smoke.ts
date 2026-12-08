@@ -2,11 +2,11 @@
 // @paritytech
 import { entropyToMiniSecret, mnemonicToEntropy } from "@polkadot-labs/hdkd-helpers";
 import { sr25519CreateDerive } from "@polkadot-labs/hdkd";
+import { createSettlementChain } from "@parity/polkadot-pay-engine";
 import * as sr25519 from "micro-sr25519";
 
 import { config } from "./src/env";
 import { openDatabase } from "./src/db/client";
-import { createSettlementChain } from "./src/modules/settlement/settlement.chain";
 import { createSettlementQueue } from "./src/modules/settlement/settlement.queue";
 import { createSettlementWorker } from "./src/modules/settlement/settlement.worker";
 

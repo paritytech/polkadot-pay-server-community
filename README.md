@@ -7,6 +7,8 @@ This is code developed and published by Parity as an experimental proof-of-conce
 
 Run a local payment API, hosted QR payment page, and admin dashboard. The backend uses PostgreSQL for state, Redis for settlement work, and the selected Polkadot People chain to observe payments.
 
+The cheque format itself (payment links, statement topics, and the encrypted cheque the Polkadot App sends) is the [`@parity/polkadot-pay`](./modules/polkadot-pay) package. The backend uses it, and other merchant apps can use it without the server. The backend image builds from `modules/`, so build it with `docker build -f modules/backend/Dockerfile modules`.
+
 ## Prerequisites
 
 - Docker Desktop (or Docker Engine with Compose) running

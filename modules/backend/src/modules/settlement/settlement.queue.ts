@@ -5,7 +5,7 @@ import { Queue, Worker } from "bullmq";
 import type { Database } from "../../db/client";
 import { logger } from "../../lib/logger";
 import { claimPaymentById, confirmPaymentFinality, type SettlementEventType } from "./settlement.claim";
-import type { SettlementChain } from "./settlement.chain";
+import type { SettlementChain } from "@parity/polkadot-pay-engine";
 
 const log = logger.child({ component: "settlement_queue" });
 

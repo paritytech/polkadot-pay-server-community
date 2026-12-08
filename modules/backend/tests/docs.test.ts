@@ -630,7 +630,7 @@ describe("Documentation routes", () => {
 
     it("documents every create-payment field and idempotency-key with exact descriptions and examples", () => {
       const fields: ReadonlyArray<readonly [string, string, unknown]> = [
-        ["amount", 'Charge amount as a decimal string with up to two fractional digits. Trimmed, must be greater than zero and at most 10000.00; rendered with Number(...).toFixed(2) (so "12" becomes "12.00").', "12.50"],
+        ["amount", 'Charge amount as a decimal string with up to two fractional digits. Trimmed, must be greater than zero and at most 10000.00; never rounded; rendered with exactly two decimals (so "12" becomes "12.00").', "12.50"],
         ["currency", "Only the CASH currency is supported.", "CASH"],
         ["description", "Optional merchant-facing description, at most 500 characters.", "Order #1234"],
         ["reference", "Optional merchant-side reference id, at most 500 characters.", "ord_1234"],

@@ -5,7 +5,7 @@ import { apiKeyId, merchantId } from "../../lib/ids.ts";
 import { sha256Hex } from "../../lib/crypto.ts";
 import { withTransaction, type Database } from "../../db/client.ts";
 import { config } from "../../env.ts";
-import { MAX_AMOUNT } from "../payments/v1/deeplink.ts";
+import { MAX_AMOUNT } from "@parity/polkadot-pay";
 import { MAX_EXPIRES_IN_SECONDS, MIN_EXPIRES_IN_SECONDS } from "../payments/payments.service.ts";
 import type { z } from "@hono/zod-openapi";
 import type { serverCapabilitiesSchema } from "./accounts.schema.ts";

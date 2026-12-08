@@ -59,7 +59,7 @@ export const createPaymentBodySchema = z
   .object({
     amount: z.string().openapi({
       description:
-        "Charge amount as a decimal string with up to two fractional digits. Trimmed, must be greater than zero and at most 10000.00; rendered with Number(...).toFixed(2) (so \"12\" becomes \"12.00\").",
+        "Charge amount as a decimal string with up to two fractional digits. Trimmed, must be greater than zero and at most 10000.00; never rounded; rendered with exactly two decimals (so \"12\" becomes \"12.00\").",
       example: "12.50",
     }),
     currency: z.literal("CASH").optional().default("CASH").openapi({

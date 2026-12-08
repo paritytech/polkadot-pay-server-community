@@ -18,6 +18,8 @@
     "@noble/ciphers": "^2.2.0",
     "@noble/curves": "^2.2.0",
     "@noble/hashes": "^2.2.0",
+    "@parity/polkadot-pay": "workspace:*",
+    "@parity/polkadot-pay-engine": "workspace:*",
     "@polkadot-api/metadata-builders": "0.14.3",
     "@polkadot-api/substrate-bindings": "0.20.3",
     "@polkadot-labs/hdkd": "^0.0.29",
@@ -31,7 +33,6 @@
     "polkadot-api": "^2.2.0",
     "postgres": "^3.4.9",
     "qrcode": "^1.5.4",
-    "scale-ts": "^1.6.0",
     "zod": "^4.1.5"
   },
   "devDependencies": {

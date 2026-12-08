@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
+import { StatementRpcClient } from "@parity/polkadot-pay-engine";
+
 import { config } from "../../../../env";
+import { engineLogger } from "../../../../lib/logger";
 import type { ChainState } from "../../../../types";
 import type { Database } from "../../../../db/client";
 import { listPaymentsForListening, purgeExpiredPaymentKeys } from "../../payments.repo";
@@ -8,7 +11,6 @@ import type { PaymentsService } from "../../payments.service";
 import type { PaymentRecord } from "../../payments.types";
 
 import { StatementIngester } from "./ingest";
-import { StatementRpcClient } from "./rpc-client";
 
 const LATE_COMPLETION_WINDOW_MS = 48 * 60 * 60 * 1000;
 
@@ -25,6 +27,7 @@ export class PaymentSubscriptionManager {
     this.ingester = new StatementIngester(payments);
     this.rpcClient = new StatementRpcClient({
       url: config.peopleRpcUrl,
+      logger: engineLogger,
       onStatements: (topicHex, statements) => {
         void this.ingester.ingestTopicStatements(topicHex, statements);
       },

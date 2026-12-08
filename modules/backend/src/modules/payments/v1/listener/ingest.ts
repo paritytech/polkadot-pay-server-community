@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
-import { CodecError } from "../wire/codec";
-import { decryptStatementData, EciesError } from "../wire/ecies";
-import { normalizeAmount } from "../deeplink";
+import { CodecError, decryptStatementData, EciesError } from "@parity/polkadot-pay";
+import { extractStatementData } from "@parity/polkadot-pay-engine";
 import { open } from "../../../../lib/crypto";
 import type { PaymentsService } from "../../payments.service";
-
-import { extractStatementData } from "./statement";
 
 export class StatementIngester {
   private readonly malformedTopics = new Set<string>();
@@ -50,7 +47,8 @@ export class StatementIngester {
           continue;
         }
 
-        if (normalizeAmount(payload.amount) !== payment.amount) {
+        // The decoder only lets canonical "12.34" amounts through, so the App's amount compares as sent.
+        if (payload.amount !== payment.amount) {
           await this.payments.storeAmountMismatch(payment.id, payload.amount);
           continue;
         }
