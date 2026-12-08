@@ -108,6 +108,9 @@ export async function insertEvent(db: Database, row: EventRecord): Promise<void>
   );
 }
 
+/** Channel on which a committed delivery wakes the dispatcher. */
+export const WEBHOOK_DELIVERIES_CHANNEL = "webhook_deliveries";
+
 export async function insertWebhookDelivery(db: Database, row: WebhookDeliveryRecord): Promise<void> {
   await db.execute(
     `INSERT INTO webhook_deliveries (
@@ -127,6 +130,9 @@ export async function insertWebhookDelivery(db: Database, row: WebhookDeliveryRe
       row.created_at,
     ],
   );
+  // Postgres sends a notification only when the surrounding transaction commits, so the dispatcher never wakes for
+  // a delivery it can't see yet, or for one that was rolled back.
+  await db.execute("SELECT pg_notify($1, '')", [WEBHOOK_DELIVERIES_CHANNEL]);
 }
 
 export async function listEvents(
@@ -203,6 +209,19 @@ export async function listDueWebhookDeliveries(db: Database, now: number, limit:
      LIMIT $2`,
     [now, limit],
   );
+}
+
+/**
+ * Takes a due delivery for this process by pushing its next attempt out to `leaseUntil`. False when another
+ * dispatcher instance took it first; if this process dies mid-send the delivery is due again once the lease passes.
+ */
+export async function claimWebhookDelivery(db: Database, deliveryId: string, now: number, leaseUntil: number): Promise<boolean> {
+  const result = await db.execute(
+    `UPDATE webhook_deliveries SET next_attempt_at = $3
+     WHERE id = $1 AND status = 'pending' AND next_attempt_at <= $2`,
+    [deliveryId, now, leaseUntil],
+  );
+  return result.count === 1;
 }
 
 export async function markWebhookDeliverySuccess(

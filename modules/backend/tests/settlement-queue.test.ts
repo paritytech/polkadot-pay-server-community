@@ -12,7 +12,7 @@ import {
 } from "../src/modules/payments/payments.repo.ts";
 import type { PaymentRecord } from "../src/modules/payments/payments.types.ts";
 import { SETTLEMENT_QUEUE_NAME, createSettlementQueue } from "../src/modules/settlement/settlement.queue.ts";
-import type { CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
+import type { CoinSnapshot, CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
 import type { SettlementQueue } from "../src/modules/settlement/settlement.queue.ts";
 import { createSettlementWorker } from "../src/modules/settlement/settlement.worker.ts";
 import { createTestDatabase, seedMerchantWithKey } from "./helpers/payment-fixture.ts";
@@ -87,6 +87,7 @@ interface FakeChainOptions {
 
 class FakeSettlementChain implements SettlementChain {
   readonly destinationAddress = DESTINATION_ADDRESS;
+  readonly coinMaximumAge = 16;
   readonly received: Uint8Array[] = [];
   callCount = 0;
   inFlight = 0;
@@ -137,8 +138,13 @@ class FakeSettlementChain implements SettlementChain {
     return true;
   }
 
-  async coinDisposition(): Promise<"source"> {
-    return "source";
+  async readCoins(secrets: readonly Uint8Array[], at: "best" | "finalized" = "best"): Promise<CoinSnapshot> {
+    return {
+      decimals: 6,
+      coins: secrets.map(() => at === "best"
+        ? { disposition: "source", planks: 20_000_000n, age: 0 }
+        : { disposition: "purse", planks: 20_000_000n }),
+    };
   }
 
   async coinFinality(): Promise<"finalized"> {

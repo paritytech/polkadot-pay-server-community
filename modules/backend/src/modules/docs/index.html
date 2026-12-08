@@ -758,11 +758,11 @@ app.listen(3000);</code></pre>
                   </tr>
                   <tr>
                     <td><code>payment.received</code></td>
-                    <td>Fulfill the order once the signature is verified.</td>
+                    <td>The payment details arrived. Wait for <code>payment.settled</code> before fulfilling the order.</td>
                   </tr>
                   <tr>
                     <td><code>payment.settling</code></td>
-                    <td>Await settlement; do not treat as complete until payment.settled arrives.</td>
+                    <td>Settlement checks that the funds cover the order amount before collecting them. Exact payments and overpayments are accepted.</td>
                   </tr>
                   <tr>
                     <td><code>payment.confirming</code></td>
@@ -774,7 +774,7 @@ app.listen(3000);</code></pre>
                   </tr>
                   <tr>
                     <td><code>payment.failed</code></td>
-                    <td>Cancel or retry the order; claim_last_error explains the failure.</td>
+                    <td>Check <code>claim_last_error</code> before creating a new payment. Insufficient funds or an unsupported currency are not retried. If settlement had already collected some funds, those funds count toward the total; a failure does not reverse earlier transfers.</td>
                   </tr>
                   <tr>
                     <td><code>payment.expired</code></td>

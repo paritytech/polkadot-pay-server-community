@@ -27,6 +27,31 @@ describe("API routes", () => {
     expect(response.status).toBe(401);
   });
 
+  it("reports what the server can do on GET /v1/account", async () => {
+    const db = await createTestDatabase("api_account_capabilities");
+    const app = createApp({
+      db,
+      payments: new PaymentsService({ db }),
+      events: new EventsService(),
+      getChainState: () => ({ chain: "reconnecting", pendingSubscriptions: 0 }),
+    });
+    const { secret } = await seedMerchantWithKey(db, "Capabilities Merchant");
+
+    const response = await app.fetch(
+      new Request("http://example.test/v1/account", { headers: { authorization: `Bearer ${secret}` } }),
+    );
+    expect(response.status).toBe(200);
+    const account = (await jsonResponse(response)) as { server: Record<string, unknown> };
+    expect(account.server).toEqual({
+      network: Bun.env.NETWORK ?? "paseo-next-v2",
+      // The suite runs without OPERATOR_MNEMONIC, so nothing would ever settle.
+      settlement_enabled: Bun.env.OPERATOR_MNEMONIC !== undefined,
+      max_amount: "10000.00",
+      min_expires_in: 60,
+      max_expires_in: 86400,
+    });
+  });
+
   it("supports signup, payment CRUD, and idempotency conflict detection", async () => {
     const db = await createTestDatabase("api_payments");
     const app = createApp({

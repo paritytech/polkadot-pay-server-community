@@ -26,6 +26,7 @@ const settlementChain = config.operatorMnemonic !== undefined
       rpcUrl: config.peopleRpcUrl,
       mnemonic: config.operatorMnemonic,
       accountPath: config.settlement.accountPath,
+      coinMaximumAge: config.network.coinMaximumAge,
     })
   : null;
 const settlementQueue = settlementChain !== null
@@ -65,7 +66,7 @@ payments.setHooks({
 
 export const app = createApp({ db, payments, events, getChainState: () => subscriptions.getChainState() });
 await subscriptions.start();
-dispatcher.start();
+await dispatcher.start();
 if (settlementWorker && settlementQueue && settlementChain) {
   settlementQueue.start();
   settlementWorker.start();
@@ -80,7 +81,7 @@ const server = Bun.serve({ port: config.port, fetch: app.fetch });
 async function shutdown(signal: string): Promise<void> {
   log.info({ event: "app_shutdown_started", signal });
   try {
-    dispatcher.stop();
+    await dispatcher.stop();
     sweeper.stop();
     settlementWorker?.stop();
     await settlementQueue?.stop();
