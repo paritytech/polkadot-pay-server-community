@@ -12,7 +12,7 @@ import {
 } from "../src/modules/payments/payments.repo.ts";
 import type { PaymentRecord } from "../src/modules/payments/payments.types.ts";
 import { SETTLEMENT_QUEUE_NAME, createSettlementQueue } from "../src/modules/settlement/settlement.queue.ts";
-import type { CoinSnapshot, CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
+import type { CoinSnapshot, CoinTransferResult, SettlementChain } from "@parity/polkadot-pay-engine";
 import type { SettlementQueue } from "../src/modules/settlement/settlement.queue.ts";
 import { createSettlementWorker } from "../src/modules/settlement/settlement.worker.ts";
 import { createTestDatabase, seedMerchantWithKey } from "./helpers/payment-fixture.ts";

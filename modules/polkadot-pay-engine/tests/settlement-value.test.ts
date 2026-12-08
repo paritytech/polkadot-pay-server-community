@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
 import { expect, it } from "bun:test";
-import { denominationPlanks, exactDenominationPlanks, formatPlanks } from "../src/modules/settlement/settlement.value";
+import { denominationPlanks, exactDenominationPlanks, formatPlanks } from "../src/chain/settlement.value.js";
 
 it.each([
   [[8, 7, 5, 6, 5, 9, 9, 6], 16_000_000n, "16.00"],

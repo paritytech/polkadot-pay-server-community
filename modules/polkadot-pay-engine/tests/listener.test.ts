@@ -2,7 +2,7 @@
 // @paritytech
 import { describe, expect, it } from "bun:test";
 
-import { StatementRpcClient } from "../src/modules/payments/v1/listener/rpc-client.ts";
+import { StatementRpcClient } from "../src/statements/rpc-client.js";
 
 describe("StatementRpcClient", () => {
   it("routes notifications for a subscribed topic", async () => {

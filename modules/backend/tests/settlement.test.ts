@@ -21,9 +21,9 @@ import {
   updatePaymentCompletion,
 } from "../src/modules/payments/payments.repo.ts";
 import type { PaymentRecord } from "../src/modules/payments/payments.types.ts";
-import type { CoinFinality, CoinSnapshot, CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
+import type { CoinFinality, CoinSnapshot, CoinTransferResult, SettlementChain } from "@parity/polkadot-pay-engine";
 import { splitSealedCoins } from "../src/modules/settlement/settlement.coins.ts";
-import { deriveSettlementAddress } from "../src/modules/settlement/settlement.mnemonic.ts";
+import { deriveSettlementAddress } from "@parity/polkadot-pay-engine";
 import { createSettlementWorker } from "../src/modules/settlement/settlement.worker.ts";
 import { claimPaymentById, confirmPaymentFinality } from "../src/modules/settlement/settlement.claim.ts";
 import type { SettlementQueue } from "../src/modules/settlement/settlement.queue.ts";

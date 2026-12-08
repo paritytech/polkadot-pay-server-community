@@ -6,7 +6,7 @@ import type { Observable } from "rxjs";
 import { Subject } from "rxjs";
 
 import { COIN_SECRET_BYTES } from "@parity/polkadot-pay";
-import { blake2_256 } from "../src/modules/settlement/coinage/scale.ts";
+import { blake2_256 } from "../src/chain/scale.js";
 
 type WatchEvent =
   | { type: "signed"; txHash: string }
@@ -137,7 +137,7 @@ function installFakes(): Fakes {
 
 const fakes = installFakes();
 
-const { createSettlementChain } = await import("../src/modules/settlement/settlement.chain.ts");
+const { createSettlementChain } = await import("../src/chain/settlement.chain.js");
 
 function makeCoinSecret(): Uint8Array {
   const bytes = new Uint8Array(COIN_SECRET_BYTES);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
-type RpcState = "connected" | "reconnecting";
+import type { EngineLogger } from "../types.js";
+
+export type StatementConnectionState = "connected" | "reconnecting";
 
 type RpcRequest =
   | { kind: "subscribe"; topicHex: string }
@@ -9,7 +11,8 @@ type RpcRequest =
 export type StatementRpcClientOptions = {
   url: string;
   onStatements: (topicHex: string, statements: string[]) => void;
-  onStateChange: (state: RpcState) => void;
+  onStateChange: (state: StatementConnectionState) => void;
+  logger?: EngineLogger;
 };
 
 type RpcNotification = {
@@ -218,7 +221,7 @@ export class StatementRpcClient {
     if (request.kind === "subscribe") {
       const subscriptionId = asString(result);
       if (!subscriptionId || error !== undefined) {
-        console.warn(`statement subscribe failed for ${request.topicHex}`);
+        this.options.logger?.warn({ event: "statement_subscribe_failed", topicHex: request.topicHex, error });
         return;
       }
       this.subscriptionByTopic.set(request.topicHex, subscriptionId);

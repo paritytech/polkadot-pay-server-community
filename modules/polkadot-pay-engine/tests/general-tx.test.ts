@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 // Not from "polkadot-api": another test file replaces that module for the whole run.
 import { Enum } from "@polkadot-api/substrate-bindings";
 
-import { buildGeneralTransaction, type GeneralTxContext } from "../src/modules/settlement/coinage/general-tx.ts";
-import { blake2_256 } from "../src/modules/settlement/coinage/scale.ts";
+import { buildGeneralTransaction, type GeneralTxContext } from "../src/chain/general-tx.js";
+import { blake2_256 } from "../src/chain/scale.js";
 
 /**
  * Runtime metadata of the Paseo Next V2 People chain at spec 3006000, gzipped. A transaction built by this code

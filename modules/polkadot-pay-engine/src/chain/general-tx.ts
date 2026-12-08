@@ -1,8 +1,9 @@
 import { getDynamicBuilder, getLookupFn } from "@polkadot-api/metadata-builders";
 import { compact, decAnyMetadata, Enum } from "@polkadot-api/substrate-bindings";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { ss58Address } from "@polkadot-labs/hdkd-helpers";
 
-import { blake2_256 } from "./scale";
+import { blake2_256 } from "./scale.js";
 
 /** Runtime facts the extension pipeline commits to (`CheckSpecVersion`, `CheckTxVersion`, `CheckGenesis`). */
 export type GeneralTxContext = {
@@ -129,7 +130,7 @@ export function buildGeneralTransaction(
   explicit[at] = encode(
     extensions[at]!.type,
     Enum("Signed", {
-      signature: Enum("Sr25519", "0x" + Buffer.from(signature).toString("hex")),
+      signature: Enum("Sr25519", "0x" + bytesToHex(signature)),
       account: ss58Address(signer.publicKey),
     }),
   );

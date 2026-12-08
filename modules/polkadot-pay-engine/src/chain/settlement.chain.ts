@@ -6,15 +6,15 @@ import { getWsProvider } from "polkadot-api/ws";
 import { sr25519CreateDerive } from "@polkadot-labs/hdkd";
 import { entropyToMiniSecret, mnemonicToEntropy, sr25519, ss58Address } from "@polkadot-labs/hdkd-helpers";
 import { bytesToNumberLE, numberToBytesLE } from "@noble/curves/utils.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { concat, of, type Subscription } from "rxjs";
 
-import { logger } from "../../lib/logger";
-import { buildGeneralTransaction, type GeneralTxContext } from "./coinage/general-tx";
-import { blake2_256 } from "./coinage/scale";
-import { deriveSettlementAddress } from "./settlement.mnemonic";
-import { exactDenominationPlanks } from "./settlement.value";
-
-const log = logger.child({ component: "settlement_chain" });
+import { componentLogger, SILENT_LOGGER } from "../logger.js";
+import type { EngineLogger } from "../types.js";
+import { buildGeneralTransaction, type GeneralTxContext } from "./general-tx.js";
+import { blake2_256 } from "./scale.js";
+import { deriveSettlementAddress } from "./settlement.mnemonic.js";
+import { exactDenominationPlanks } from "./settlement.value.js";
 
 // CustomInvalidity in paritytech/individuality-community/pallets/coinage/src/lib.rs.
 const COINAGE_INVALIDITY: Partial<Record<number, string>> = {
@@ -82,7 +82,7 @@ function describeCoinageInvalidity(err: unknown): string | undefined {
   return `coin transfer rejected: ${COINAGE_INVALIDITY[code] ?? "Invalid / Custom"} (${code})`;
 }
 
-const toHex = (bytes: Uint8Array): string => "0x" + Buffer.from(bytes).toString("hex");
+const toHex = (bytes: Uint8Array): string => "0x" + bytesToHex(bytes);
 
 async function encodedCallBytes(tx: {
   getEncodedData: () => Promise<{ asBytes?: () => Uint8Array } | Uint8Array>;
@@ -127,6 +127,7 @@ function coinSecretToEd25519Bytes(coinSecret: Uint8Array): Uint8Array {
 
 /** Hook failures are diagnostics, never a reason to fail or retry a transfer that already landed. */
 async function runHook<A extends unknown[]>(
+  log: EngineLogger,
   name: string,
   hook: ((...args: A) => void | Promise<void>) | undefined,
   ...args: A
@@ -173,6 +174,17 @@ export type CoinSnapshot = {
 
 type StoredCoin = { instance_id: number; value: number; age: number };
 type StoredCoinageInstance = { asset_id: unknown; asset_unit: bigint };
+
+type StorageEntry = { getValue(...keysAndOptions: unknown[]): Promise<unknown> };
+
+interface CoinageUnsafeApi {
+  query: {
+    Coinage: { CoinsByOwner: StorageEntry; Instances: StorageEntry };
+    Assets: { Metadata: StorageEntry };
+  };
+  tx: { Coinage: { transfer(args: { to: string }): Parameters<typeof encodedCallBytes>[0] } };
+  constants: { System: { Version(): Promise<unknown> } };
+}
 
 /**
  * Where a claimed coin stands against finality — the evidence chat transfers use:
@@ -239,7 +251,9 @@ export function createSettlementChain(options: {
   inclusionTimeoutMs?: number;
   /** Builds the claim extrinsic; tests substitute it to avoid needing real runtime metadata. */
   buildTransaction?: typeof buildGeneralTransaction;
+  logger?: EngineLogger;
 }): SettlementChain {
+  const log = componentLogger(options.logger ?? SILENT_LOGGER, "settlement_chain");
   const inclusionTimeoutMs = options.inclusionTimeoutMs ?? 60_000;
   const coinageInstanceId = options.coinageInstanceId ?? 0;
   const destinationAddress = deriveSettlementAddress(options.mnemonic, options.accountPath);
@@ -260,7 +274,7 @@ export function createSettlementChain(options: {
       throw err;
     }
   };
-  const api = () => connection().getUnsafeApi();
+  const api = (): CoinageUnsafeApi => connection().getUnsafeApi() as unknown as CoinageUnsafeApi;
 
   /** The metadata is ~0.5 MB; fetch it once per runtime version rather than for every coin. */
   let cachedTxContext: GeneralTxContext | null = null;
@@ -295,7 +309,7 @@ export function createSettlementChain(options: {
   /** A fresh settlement-owned account per coin, so no destination ever holds two coins. */
   const purseAccountFor = (coinPublicKey: Uint8Array): string =>
     ss58Address(
-      derive(`${options.accountPath}//purse//${Buffer.from(coinPublicKey.subarray(0, 15)).toString("hex")}`).publicKey,
+      derive(`${options.accountPath}//purse//${bytesToHex(coinPublicKey.subarray(0, 15))}`).publicKey,
     );
 
   return {
@@ -379,7 +393,7 @@ export function createSettlementChain(options: {
           let dropped = false;
           let watchClosed = false;
           let promiseSettled = false;
-          let timer: NodeJS.Timeout | null = null;
+          let timer: ReturnType<typeof setTimeout> | null = null;
 
           const clearInclusionTimer = (): void => {
             if (timer === null) return;
@@ -413,7 +427,7 @@ export function createSettlementChain(options: {
               if (!promiseSettled) {
                 settleReject(new Error(reason));
               }
-              await runHook("onDropped", hooks?.onDropped, droppedTxHash, reason);
+              await runHook(log, "onDropped", hooks?.onDropped, droppedTxHash, reason);
               return;
             }
             settleReject(new Error(reason));
@@ -426,7 +440,7 @@ export function createSettlementChain(options: {
                 if (submittedTxHash) return;
                 submittedTxHash = event.txHash;
                 log.info({ event: "settlement_coin_transfer_signed", coinAddress, to, txHash: event.txHash });
-                await runHook("onSubmitted", hooks?.onSubmitted, event.txHash);
+                await runHook(log, "onSubmitted", hooks?.onSubmitted, event.txHash);
                 return;
               }
               if (event.type === "txBestBlocksState") {
@@ -445,7 +459,7 @@ export function createSettlementChain(options: {
                 includedTxHash = event.txHash;
                 clearInclusionTimer();
                 log.info({ event: "settlement_coin_transfer_included", coinAddress, to, txHash: event.txHash });
-                await runHook("onIncluded", hooks?.onIncluded, event.txHash);
+                await runHook(log, "onIncluded", hooks?.onIncluded, event.txHash);
                 if (dropped) {
                   settleReject(new Error("coin transfer dropped before inclusion could resolve"));
                   return;
@@ -470,7 +484,7 @@ export function createSettlementChain(options: {
 
               if (!includedTxHash) {
                 includedTxHash = event.txHash;
-                await runHook("onIncluded", hooks?.onIncluded, event.txHash);
+                await runHook(log, "onIncluded", hooks?.onIncluded, event.txHash);
                 if (dropped) {
                   settleReject(new Error("coin transfer dropped before inclusion could resolve"));
                   return;
@@ -479,7 +493,7 @@ export function createSettlementChain(options: {
               }
               closeWatch();
               log.info({ event: "settlement_coin_transfer_completed", coinAddress, to, txHash: event.txHash });
-              await runHook("onFinalized", hooks?.onFinalized, event.txHash);
+              await runHook(log, "onFinalized", hooks?.onFinalized, event.txHash);
             },
             error: async (err) => {
               if (watchClosed) return;

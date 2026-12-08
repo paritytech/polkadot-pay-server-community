@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
 import { CodecError, decryptStatementData, EciesError } from "@parity/polkadot-pay";
+import { extractStatementData } from "@parity/polkadot-pay-engine";
 import { open } from "../../../../lib/crypto";
 import type { PaymentsService } from "../../payments.service";
-
-import { extractStatementData } from "./statement";
 
 export class StatementIngester {
   private readonly malformedTopics = new Set<string>();

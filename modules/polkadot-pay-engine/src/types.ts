@@ -132,3 +132,11 @@ export interface PaymentEngine {
   onEvent(listener: (event: PaymentEvent) => void | Promise<void>): () => void;
   capabilities(): EngineCapabilities;
 }
+
+export interface EngineTimings {
+  sweepIntervalMs: number;
+  settlementPollMs: number;
+  claimRetryBaseMs: number;
+  coinDetectWindowMs: number;
+  coinDetectPollMs: number;
+}

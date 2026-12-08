@@ -18,9 +18,8 @@ import {
   touchPaymentSettlementLease,
 } from "../../modules/payments/payments.repo";
 import type { PaymentRecord } from "../../modules/payments/payments.types";
-import type { CoinSnapshot, SettlementChain } from "./settlement.chain";
+import { cashCents, formatPlanks, type CoinSnapshot, type SettlementChain } from "@parity/polkadot-pay-engine";
 import { splitSealedCoins } from "./settlement.coins";
-import { cashCents, formatPlanks } from "./settlement.value";
 
 const log = logger.child({ component: "settlement_claim" });
 
