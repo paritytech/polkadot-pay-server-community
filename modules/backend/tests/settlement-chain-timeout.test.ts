@@ -409,7 +409,7 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
 });
 
 describe("createSettlementChain — coinFinality", () => {
-  const chain = () => createSettlementChain({ rpcUrl: "ws://fake", mnemonic: MNEMONIC, accountPath: ACCOUNT_PATH });
+  const chain = () => createSettlementChain({ rpcUrl: "ws://fake", mnemonic: MNEMONIC, accountPath: ACCOUNT_PATH, coinMaximumAge: 16 });
 
   it("is final once the purse holds the coin, even if the payer put another coin on the source address", async () => {
     // The fake reports a coin at every address: the purse and the re-filled source.
