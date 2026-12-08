@@ -2,7 +2,11 @@
 // @paritytech
 import type { Database } from "../../db/client";
 import { logger } from "../../lib/logger";
-import { listUnclaimedPaymentsForSettlement, reclaimStalePaymentSettlements } from "../../modules/payments/payments.repo";
+import {
+  listPaymentsAwaitingFinality,
+  listUnclaimedPaymentsForSettlement,
+  reclaimStalePaymentSettlements,
+} from "../../modules/payments/payments.repo";
 import type { SettlementQueue } from "./settlement.queue";
 
 const log = logger.child({ component: "settlement_worker" });
@@ -16,6 +20,8 @@ export type SettlementWorker = {
 export type SettlementWorkerOptions = {
   queue: SettlementQueue;
   intervalMs?: number;
+  /** How often confirming payments are checked for finality; claims finalize ~30s after inclusion. */
+  finalityIntervalMs?: number;
   batchSize?: number;
   leaseMs?: number;
 };
@@ -23,11 +29,30 @@ export type SettlementWorkerOptions = {
 export function createSettlementWorker(db: Database, options: SettlementWorkerOptions): SettlementWorker {
   const { queue } = options;
   const intervalMs = options.intervalMs ?? 20_000;
+  const finalityIntervalMs = options.finalityIntervalMs ?? 3_000;
   const batchSize = options.batchSize ?? 10;
   const leaseMs = options.leaseMs ?? 5 * 60_000;
 
   let timer: ReturnType<typeof setInterval> | null = null;
+  let finalityTimer: ReturnType<typeof setInterval> | null = null;
   let running = false;
+  let checkingFinality = false;
+
+  const confirmFinality = async (): Promise<void> => {
+    if (checkingFinality) return;
+    checkingFinality = true;
+    try {
+      for (const payment of await listPaymentsAwaitingFinality(db, batchSize)) {
+        try {
+          await queue.confirmFinality(payment.id);
+        } catch (err) {
+          log.error({ event: "settlement_finality_check_failed", paymentId: payment.id, err });
+        }
+      }
+    } finally {
+      checkingFinality = false;
+    }
+  };
 
   const tick = async (): Promise<void> => {
     if (running) {
@@ -54,6 +79,7 @@ export function createSettlementWorker(db: Database, options: SettlementWorkerOp
         await queue.enqueue(payment.id);
         enqueuedCount += 1;
       }
+      await confirmFinality();
 
       log.debug({
         event: "settlement_poll_completed",
@@ -82,15 +108,22 @@ export function createSettlementWorker(db: Database, options: SettlementWorkerOp
     start: () => {
       if (timer) return;
       timer = setInterval(() => void tick(), intervalMs);
+      finalityTimer = setInterval(() => {
+        confirmFinality().catch((err) => log.error({ event: "settlement_finality_poll_failed", err }));
+      }, finalityIntervalMs);
       void tick();
-      log.info({ event: "settlement_poll_scheduler_started", intervalMs, batchSize, leaseMs });
+      log.info({ event: "settlement_poll_scheduler_started", intervalMs, finalityIntervalMs, batchSize, leaseMs });
     },
     stop: () => {
       if (timer) {
         clearInterval(timer);
         timer = null;
-        log.info({ event: "settlement_poll_scheduler_stopped" });
       }
+      if (finalityTimer) {
+        clearInterval(finalityTimer);
+        finalityTimer = null;
+      }
+      log.info({ event: "settlement_poll_scheduler_stopped" });
     },
   };
 }

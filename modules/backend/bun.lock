@@ -9,6 +9,8 @@
         "@noble/ciphers": "^2.2.0",
         "@noble/curves": "^2.2.0",
         "@noble/hashes": "^2.2.0",
+        "@polkadot-api/metadata-builders": "0.14.3",
+        "@polkadot-api/substrate-bindings": "0.20.3",
         "@polkadot-labs/hdkd": "^0.0.29",
         "@polkadot-labs/hdkd-helpers": "^0.0.31",
         "@scalar/hono-api-reference": "^0.9.16",

@@ -4,7 +4,7 @@ import { Queue, Worker } from "bullmq";
 
 import type { Database } from "../../db/client";
 import { logger } from "../../lib/logger";
-import { claimPaymentById, type SettlementEventType } from "./settlement.claim";
+import { claimPaymentById, confirmPaymentFinality, type SettlementEventType } from "./settlement.claim";
 import type { SettlementChain } from "./settlement.chain";
 
 const log = logger.child({ component: "settlement_queue" });
@@ -16,6 +16,8 @@ const WORKER_LOCK_MS = 120_000;
 
 export type SettlementQueue = {
   enqueue: (paymentId: string) => Promise<void>;
+  /** Settles a parked `confirming` payment once its claims are finalized; cheap reads, so it runs in-process rather than as a job. */
+  confirmFinality: (paymentId: string) => Promise<void>;
   start: () => void;
   stop: () => Promise<void>;
 };
@@ -52,6 +54,8 @@ export function createSettlementQueue(options: SettlementQueueOptions): Settleme
   let stopped = false;
 
   return {
+    confirmFinality: (paymentId) => confirmPaymentFinality(deps, paymentId),
+
     enqueue: async (paymentId) => {
       if (stopped) {
         log.debug({ event: "settlement_payment_enqueue_skipped", paymentId, reason: "queue_stopped" });

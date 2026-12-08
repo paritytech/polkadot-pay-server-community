@@ -141,6 +141,10 @@ class FakeSettlementChain implements SettlementChain {
     return "source";
   }
 
+  async coinFinality(): Promise<"finalized"> {
+    return "finalized";
+  }
+
   waitForCall(callNumber: number): Promise<void> {
     return readDeferred(this.started, callNumber - 1).promise;
   }
@@ -278,6 +282,9 @@ describe("Settlement queue", () => {
       await withDeadline(inspector.close());
     }
 
+    const confirming = await Promise.all(payments.map((payment) => findPaymentByIdAnyMerchant(db, payment.id)));
+    expect(confirming.every((payment) => payment?.status === "confirming")).toBe(true);
+    await producer.tick();
     const states = await Promise.all(payments.map((payment) => findPaymentByIdAnyMerchant(db, payment.id)));
     expect(states.every((payment) => payment?.status === "settled")).toBe(true);
   });
@@ -344,7 +351,7 @@ describe("Settlement queue", () => {
     expect(chain.callCount).toBe(1);
   });
 
-  it("marks a completed payment as claimed with the last transferred coin hash", async () => {
+  it("ends the claim job at confirming and settles once the claims are finalized", async () => {
     const db = await createTestDatabase("settle_queue_happy");
     const { merchant } = await seedMerchantWithKey(db);
     const coins = [makeCoinSecret(31), makeCoinSecret(37)];
@@ -362,6 +369,8 @@ describe("Settlement queue", () => {
     await producer.tick();
     await completion;
 
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("confirming");
+    await producer.tick();
     const updated = await findPaymentByIdAnyMerchant(db, payment.id);
     expect(updated?.status).toBe("settled");
     expect(updated?.claim_last_error).toBeNull();
@@ -413,7 +422,7 @@ describe("Settlement queue", () => {
     trackedQueues.push({ queue, events, redisUrl: REDIS_URL });
     queue.start();
 
-    const worker = createSettlementWorker(db, { queue, intervalMs: 20_000, leaseMs: 60_000 });
+    const worker = createSettlementWorker(db, { queue, intervalMs: 20_000, finalityIntervalMs: 50, leaseMs: 60_000 });
     worker.start();
 
     await chain.waitForCall(1);
@@ -426,8 +435,7 @@ describe("Settlement queue", () => {
     chain.releaseCall(1);
     await completion;
 
-    const settled = await findPaymentByIdAnyMerchant(db, payment.id);
-    expect(settled?.status).toBe("settled");
+    await pollUntil("finality poll settles the payment", async () => (await findPaymentByIdAnyMerchant(db, payment.id))?.status === "settled");
 
     worker.stop();
   });
@@ -465,6 +473,8 @@ describe("Settlement queue", () => {
       await withDeadline(inspector.close());
     }
 
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("confirming");
+    await queue.confirmFinality(payment.id);
     const settled = await findPaymentByIdAnyMerchant(db, payment.id);
     expect(settled?.status).toBe("settled");
     expect(chain.callCount).toBe(1);

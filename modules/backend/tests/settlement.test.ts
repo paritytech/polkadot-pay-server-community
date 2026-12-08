@@ -10,18 +10,19 @@ import {
   findPaymentByIdAnyMerchant,
   insertPayment,
   listUnclaimedPaymentsForSettlement,
-  markPaymentClaimed,
+  markPaymentSettled,
+  parkConfirmingPayment,
   reclaimStalePaymentSettlements,
   recordIncludedPaymentCoin,
   storeCanceledPaymentCoins,
   updatePaymentCompletion,
 } from "../src/modules/payments/payments.repo.ts";
 import type { PaymentRecord } from "../src/modules/payments/payments.types.ts";
-import type { CoinDisposition, CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
+import type { CoinDisposition, CoinFinality, CoinTransferResult, SettlementChain } from "../src/modules/settlement/settlement.chain.ts";
 import { splitSealedCoins } from "../src/modules/settlement/settlement.coins.ts";
 import { deriveSettlementAddress } from "../src/modules/settlement/settlement.mnemonic.ts";
 import { createSettlementWorker } from "../src/modules/settlement/settlement.worker.ts";
-import { claimPaymentById } from "../src/modules/settlement/settlement.claim.ts";
+import { claimPaymentById, confirmPaymentFinality } from "../src/modules/settlement/settlement.claim.ts";
 import type { SettlementQueue } from "../src/modules/settlement/settlement.queue.ts";
 import { createTestDatabase, seedMerchantWithKey } from "./helpers/payment-fixture.ts";
 
@@ -63,6 +64,7 @@ interface FakeChainOptions {
   captureHooks?: (hooks: TransferCoinHooks, txHash: string) => void;
   dispositionFor?: (coinSecret: Uint8Array) => CoinDisposition;
   dispositionHold?: Promise<void>;
+  finalityFor?: (coinSecret: Uint8Array) => CoinFinality;
 }
 
 class FakeSettlementChain implements SettlementChain {
@@ -180,6 +182,10 @@ class FakeSettlementChain implements SettlementChain {
     return this.options.dispositionFor?.(coinSecret) ?? "source";
   }
 
+  async coinFinality(coinSecret: Uint8Array): Promise<CoinFinality> {
+    return this.options.finalityFor?.(coinSecret) ?? "finalized";
+  }
+
   async close(): Promise<void> {}
 }
 
@@ -193,6 +199,7 @@ function inlineQueue(
   return {
     enqueue: (paymentId) =>
       claimPaymentById({ db, chain, maxAttempts, leaseHeartbeatMs, notify, coinDetectWindowMs: 100, coinDetectPollMs: 20 }, paymentId),
+    confirmFinality: (paymentId) => confirmPaymentFinality({ db, chain, notify }, paymentId),
     start: () => {},
     stop: async () => {},
   };
@@ -668,26 +675,115 @@ describe("SettlementWorker state machine", () => {
     expect(reclaimed?.settling_since).toBeNull();
   });
 
-  it("settles on inclusion alone, without waiting for the transfer to finalize", async () => {
-    const db = await createTestDatabase("settle_on_inclusion");
+  it("stays confirming after inclusion and settles only once every claim is finalized", async () => {
+    const db = await createTestDatabase("settle_on_finality");
     const { merchant } = await seedMerchantWithKey(db);
-    const coins = [makeCoinSecret(89)];
+    const coins = [makeCoinSecret(89), makeCoinSecret(91)];
     const payment = await insertCompletedPayment(db, merchant.id, seal(concat(coins)), coins.length, "11.00");
 
-    const captured: TransferCoinHooks[] = [];
-    const chain = new FakeSettlementChain({ captureHooks: (hooks) => captured.push(hooks) });
-    const worker = createSettlementWorker(db, { queue: inlineQueue(db, chain, 5), leaseMs: 60_000 });
+    const events: string[] = [];
+    const finalized = new Set<number>();
+    const chain = new FakeSettlementChain({ finalityFor: (coin) => (finalized.has(coin[0]!) ? "finalized" : "pending") });
+    const worker = createSettlementWorker(db, {
+      queue: inlineQueue(db, chain, 5, async (_id, type) => {
+        events.push(type);
+      }),
+      leaseMs: 60_000,
+    });
 
     await worker.tick();
+    const included = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(included?.status).toBe("confirming");
+    expect(included?.claimed_at).not.toBeNull();
+    expect(included?.settling_since).toBeNull();
 
-    const settledState = await findPaymentByIdAnyMerchant(db, payment.id);
-    expect(settledState?.status).toBe("settled");
-    expect(settledState?.claimed_at).not.toBeNull();
+    finalized.add(coins[0]![0]!);
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("confirming");
 
-    await captured[0]?.onFinalized?.("0xlate");
-    const afterFinality = await findPaymentByIdAnyMerchant(db, payment.id);
-    expect(afterFinality?.status).toBe("settled");
-    expect(afterFinality?.claimed_at).toBe(settledState!.claimed_at);
+    finalized.add(coins[1]![0]!);
+    await worker.tick();
+    const settled = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(settled?.status).toBe("settled");
+    expect(settled?.completed_at).not.toBeNull();
+    expect(settled?.claimed_at).toBe(included!.claimed_at);
+    expect(events).toEqual(["payment.settling", "payment.confirming", "payment.settled"]);
+    expect(chain.callCount).toBe(2);
+  });
+
+  it("reopens a confirming payment whose claim was dropped before finality, then settles the replay", async () => {
+    const db = await createTestDatabase("settle_dropped_before_finality");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coins = [makeCoinSecret(95)];
+    const payment = await insertCompletedPayment(db, merchant.id, seal(concat(coins)), coins.length, "13.00");
+
+    const captured: TransferCoinHooks[] = [];
+    const events: string[] = [];
+    let finality: CoinFinality = "pending";
+    const chain = new FakeSettlementChain({ captureHooks: (hooks) => captured.push(hooks), finalityFor: () => finality });
+    const worker = createSettlementWorker(db, {
+      queue: inlineQueue(db, chain, 5, async (_id, type) => {
+        events.push(type);
+      }),
+      leaseMs: 60_000,
+    });
+
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("confirming");
+
+    await captured[0]?.onDropped?.(Object.values((await findPaymentByIdAnyMerchant(db, payment.id))!.claim_included_coins)[0], "reorged out");
+
+    const reopened = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(reopened?.status).toBe("settling");
+    expect(reopened?.claimed_at).toBeNull();
+    expect(reopened?.settling_since).toBeNull();
+    expect(reopened?.claim_attempts).toBe(1);
+    expect(reopened?.claim_last_error).toBe("reorged out");
+    expect(events).toContain("payment.settling");
+
+    finality = "finalized";
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("settled");
+    expect(chain.callCount).toBe(2);
+  });
+
+  it("replays a claim the finality check finds missing from the best chain", async () => {
+    const db = await createTestDatabase("settle_finality_reverted");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coins = [makeCoinSecret(99)];
+    const payment = await insertCompletedPayment(db, merchant.id, seal(concat(coins)), coins.length, "4.00");
+
+    const events: string[] = [];
+    let finality: CoinFinality = "pending";
+    const chain = new FakeSettlementChain({ finalityFor: () => finality });
+    const worker = createSettlementWorker(db, {
+      queue: inlineQueue(db, chain, 5, async (_id, type) => {
+        events.push(type);
+      }),
+      leaseMs: 60_000,
+    });
+
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("confirming");
+
+    finality = "reverted";
+    await worker.tick();
+    const reopened = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(reopened?.status).toBe("settling");
+    expect(reopened?.claim_included_coins).toEqual({});
+    expect(reopened?.claim_last_error).toBe("1 claim(s) no longer on chain");
+
+    finality = "finalized";
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("settled");
+    expect(chain.callCount).toBe(2);
+    expect(events).toEqual([
+      "payment.settling",
+      "payment.confirming",
+      "payment.settling",
+      "payment.confirming",
+      "payment.settled",
+    ]);
   });
 
   it("ignores a drop signal after settlement and never reverts the payment", async () => {
@@ -1178,8 +1274,8 @@ describe("SettlementWorker state machine", () => {
     const coinAddress = staleChain.coinAddress(coins[0]);
     const otherWorkerTxHash = "0xother-worker-settled-it";
     await recordIncludedPaymentCoin(db, payment.id, coinAddress, otherWorkerTxHash);
-    const claimed = await markPaymentClaimed(db, payment.id, otherWorkerTxHash, Date.now());
-    expect(claimed).toBe(true);
+    expect(await parkConfirmingPayment(db, payment.id, otherWorkerTxHash, Date.now())).toBe("settling");
+    expect(await markPaymentSettled(db, payment.id, Date.now())).toBe(true);
     const settledByOther = await findPaymentByIdAnyMerchant(db, payment.id);
     expect(settledByOther?.status).toBe("settled");
 

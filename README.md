@@ -33,7 +33,6 @@ Set these variables before starting the application:
 | `REDIS_URL` | No | Redis connection URL. Defaults to the Compose Redis service. |
 | `OPERATOR_MNEMONIC` | No | Operator BIP39 mnemonic that funds coin mints via topUp and receives automatic settlement. Leave empty to disable top-ups and use the manual claim-export flow. |
 | `SETTLEMENT_ACCOUNT_PATH` | No | Sr25519 derivation path for the operator account used by auto-settlement. Empty uses the mnemonic's default account. |
-| `PAYMENTS_V1_AUTH_KEY` | No | 0x-prefixed 32-byte ed25519 seed (64 hex chars). Authorizes `Coinage.transfer` on the People chain; without it, coin offboarding fails with `System.CallFiltered`. |
 | `SETTLEMENT_POLL_MS` | No | Settlement-worker polling interval in milliseconds; defaults to `20000`. |
 | `SETTLEMENT_MAX_CLAIM_ATTEMPTS` | No | Settlement claim attempts before a payment is marked `failed`; defaults to `2`. |
 
@@ -43,7 +42,7 @@ For local Compose, the template already supplies working PostgreSQL, Redis, port
 openssl rand -hex 32
 ```
 
-`MASTER_KEY`, `SIGNUP_CODE`, `PAYMENTS_V1_AUTH_KEY`, and `OPERATOR_MNEMONIC` are secrets.
+`MASTER_KEY`, `SIGNUP_CODE`, and `OPERATOR_MNEMONIC` are secrets.
 
 ## Run the app
 
@@ -135,7 +134,7 @@ Before deploying it for real use cases, you are responsible for:
 
 - Reviewing the code yourself; this is a reference proof-of-concept, not a hardened production build.
 - Checking that dependencies are up to date and free of known vulnerabilities.
-- Securing your own fork or deployment environment, especially `MASTER_KEY`, `SIGNUP_CODE`, `OPERATOR_MNEMONIC`, `PAYMENTS_V1_AUTH_KEY`, database credentials, and CI secrets.
+- Securing your own fork or deployment environment, especially `MASTER_KEY`, `SIGNUP_CODE`, `OPERATOR_MNEMONIC`, database credentials, and CI secrets.
 - Tracking the latest tagged release / commits for security fixes; older releases are not backported (exceptions might apply).
 
 For Parity's security disclosure process and Bug Bounty program, see [parity.io/bug-bounty](https://parity.io/bug-bounty). See [SECURITY.md](./SECURITY.md) for this repository's security policy and safe-use guidance.
