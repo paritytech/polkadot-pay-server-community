@@ -48,12 +48,13 @@ export function createMemoryStore(): PaymentStore {
     },
 
     async reserveCoins(paymentId, coinAddresses) {
-      const heldByOtherPayments: string[] = [];
-      for (const address of coinAddresses) {
+      const addresses = [...new Set(coinAddresses)];
+      const heldByOtherPayments = addresses.filter((address) => {
         const owner = paymentIdByCoin.get(address);
-        if (owner === undefined) paymentIdByCoin.set(address, paymentId);
-        else if (owner !== paymentId) heldByOtherPayments.push(address);
-      }
+        return owner !== undefined && owner !== paymentId;
+      });
+      // All or nothing: a payment that cannot have every coin takes none, so it cannot park the others behind a failure.
+      if (heldByOtherPayments.length === 0) for (const address of addresses) paymentIdByCoin.set(address, paymentId);
       return { heldByOtherPayments };
     },
 

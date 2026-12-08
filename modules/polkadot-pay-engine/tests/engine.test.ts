@@ -4,6 +4,7 @@ import { generatePaymentKeypair, topicHex } from "@parity/polkadot-pay";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
 import { createPaymentEngine } from "../src/engine.js";
+import { transitionPayment } from "../src/transition.js";
 import { PaymentInputError } from "../src/errors.js";
 import { createSecretBox } from "../src/secret-box.js";
 import { createMemoryStore } from "../src/stores/memory.js";
@@ -211,6 +212,38 @@ describe("payment engine", () => {
     expect(harness.typesFor(payment.id)).toEqual(["payment.received", "payment.settling", "payment.failed"]);
   });
 
+  it("forgets the payer's coin secrets when a payment fails, because the payer can spend those coins again", async () => {
+    const chain = new FakeChain();
+    const harness = await startEngine({ chain });
+    const payment = await harness.engine.createPayment({ amount: "10" });
+    const coin = coinSecret(13);
+    chain.fund(coin, 999n);
+    await sendCheque(harness, payment, [coin]);
+    await waitForStatus(harness, payment.id, "failed");
+
+    expect((await harness.store.get(payment.id))?.coinSecretsSealed).toBeNull();
+  });
+
+  it("still emits payment.failed when releasing the unclaimed coins fails", async () => {
+    const chain = new FakeChain();
+    const inner = createMemoryStore();
+    const store: PaymentStore = {
+      ...inner,
+      async releaseCoinsExcept() {
+        throw new Error("disk full");
+      },
+    };
+    const harness = await startEngine({ chain, store });
+    const payment = await harness.engine.createPayment({ amount: "10" });
+    const coin = coinSecret(14);
+    chain.fund(coin, 999n);
+    await sendCheque(harness, payment, [coin]);
+    await waitForStatus(harness, payment.id, "failed");
+
+    await waitFor(() => harness.typesFor(payment.id).includes("payment.failed"));
+    expect(harness.typesFor(payment.id)).toEqual(["payment.received", "payment.settling", "payment.failed"]);
+  });
+
   it("fails at once when a coin has reached its maximum age", async () => {
     const chain = new FakeChain();
     const harness = await startEngine({ chain });
@@ -295,7 +328,7 @@ describe("payment engine", () => {
     await waitForStatus(harness, payment.id, "failed");
 
     expect(chain.transfers).toHaveLength(3);
-    expect(await harness.store.get(payment.id)).toMatchObject({ claimAttempts: 3, lastError: "rpc unavailable" });
+    expect(await harness.store.get(payment.id)).toMatchObject({ claimAttempts: 3, lastError: "rpc unavailable", coinSecretsSealed: null });
     expect(await harness.store.reserveCoins("another-payment", ["coin-12"])).toEqual({ heldByOtherPayments: [] });
   });
 
@@ -323,7 +356,52 @@ describe("payment engine", () => {
     await expect(harness.engine.createPayment({ amount: "1.234" })).rejects.toMatchObject({ code: "invalid_amount" });
     await expect(harness.engine.createPayment({ amount: "10000.01" })).rejects.toMatchObject({ code: "amount_too_large" });
     await expect(harness.engine.createPayment({ amount: "1", expiresInSeconds: 59 })).rejects.toMatchObject({ code: "invalid_expires_in" });
+    await expect(harness.engine.createPayment({ amount: "1", idempotentId: "  " })).rejects.toMatchObject({ code: "invalid_idempotent_id" });
     expect(await harness.store.listOldestByStatus(["pending"], 10)).toEqual([]);
+  });
+
+  it("does not take a cheque for a pending payment that is overdue by more than the late window", async () => {
+    const harness = await startEngine({ chain: new FakeChain() });
+    const payment = await harness.engine.createPayment({ amount: "1", expiresInSeconds: 60 });
+    const record = (await harness.store.get(payment.id))!;
+    harness.clock.now += 60_000 + 48 * HOUR_MS + 1;
+    const cheque = chequeStatement({ id: payment.id, publicKeyHex: record.publicKeyHex, amount: "1.00", coins: [coinSecret(15)] });
+
+    // Delivered before the sweep has expired the payment.
+    harness.statements.deliver(topicHex(payment.id), [cheque]);
+    await waitFor(async () => (await statusOf(harness, payment.id)) === "expired");
+
+    expect(harness.typesFor(payment.id)).toEqual(["payment.expired"]);
+  });
+
+  it("can be started again after a start that failed, and after a stop", async () => {
+    const statements = new FakeStatements();
+    let failures = 1;
+    statements.start = () => {
+      if (failures-- > 0) throw new Error("statement source unavailable");
+    };
+    const engine = createPaymentEngine({ network: "t", store: createMemoryStore(), statements, secrets: SECRETS, timings: FAST_TIMINGS });
+    running.push(engine);
+
+    await expect(engine.start()).rejects.toThrow("statement source unavailable");
+    await engine.start();
+
+    const payment = await engine.createPayment({ amount: "1" });
+    expect(statements.handlers.has(topicHex(payment.id))).toBe(true);
+    await engine.stop();
+    await engine.start();
+    await engine.stop();
+  });
+
+  it("keeps the topic and creation time of a payment whatever a transition returns", async () => {
+    const store = createMemoryStore();
+    const harness = await startEngine({ store });
+    const payment = await harness.engine.createPayment({ amount: "1" });
+
+    await transitionPayment(store, payment.id, (current) => ({ ...current, topicHex: "other", createdAt: 1, status: "expired" }));
+
+    const stored = (await store.get(payment.id))!;
+    expect(stored).toMatchObject({ status: "expired", topicHex: topicHex(payment.id), createdAt: payment.createdAt });
   });
 
   it("resumes a received and a confirming payment from the store after a restart", async () => {
@@ -399,6 +477,16 @@ describe("payment engine", () => {
     expect(await harness.engine.getPayment("payUNKNOWN")).toBeNull();
     await expect(harness.engine.cancelPayment(payment.id)).rejects.toMatchObject({ code: "payment_not_cancelable" });
     expect(harness.typesFor(payment.id)).toEqual(["payment.canceled"]);
+  });
+});
+
+describe("memory store coin reservations", () => {
+  it("reserves all of a payment's coins or none", async () => {
+    const store = createMemoryStore();
+    await store.reserveCoins("first", ["a"]);
+
+    expect(await store.reserveCoins("second", ["a", "b", "b"])).toEqual({ heldByOtherPayments: ["a"] });
+    expect(await store.reserveCoins("third", ["b"])).toEqual({ heldByOtherPayments: [] });
   });
 });
 

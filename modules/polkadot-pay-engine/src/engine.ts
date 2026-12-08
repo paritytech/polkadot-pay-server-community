@@ -160,6 +160,7 @@ export function createPaymentEngine(options: PaymentEngineOptions): PaymentEngin
 
   function scheduleRetry(paymentId: string, attempt: number): void {
     const delayMs = timings.claimRetryBaseMs * 2 ** Math.max(0, attempt - 1);
+    clearTimeout(retryTimers.get(paymentId));
     retryTimers.set(
       paymentId,
       setTimeout(() => {
@@ -179,7 +180,12 @@ export function createPaymentEngine(options: PaymentEngineOptions): PaymentEngin
       log.error({ event: "payment_private_key_unreadable", paymentId, err });
       return;
     }
-    const cheque = findCheque(record, privateKey, hexStatements, log);
+    let cheque: ReturnType<typeof findCheque>;
+    try {
+      cheque = findCheque(record, privateKey, hexStatements, log);
+    } finally {
+      privateKey.fill(0);
+    }
     if (!cheque) return;
     const coinSecretsSealed = secrets.seal(joinCoinSecrets(cheque.coins));
     const receivedAt = clock();
@@ -304,10 +310,20 @@ export function createPaymentEngine(options: PaymentEngineOptions): PaymentEngin
     async start() {
       if (running) return;
       running = true;
-      statements.start();
-      await resumeListening();
-      await track(sweep, "sweep");
-      await track(pollSettlement, "settlement");
+      try {
+        statements.start();
+        await resumeListening();
+        await track(sweep, "sweep");
+        await track(pollSettlement, "settlement");
+      } catch (err) {
+        // Leave the engine startable again instead of half running.
+        running = false;
+        for (const topic of [...listeningTopics.keys()]) stopListening(topic);
+        statements.stop();
+        throw err;
+      }
+      // A stop() that arrived while the first sweep ran has already declared the engine stopped.
+      if (!running) return;
       intervals = [
         setInterval(() => void track(sweep, "sweep"), timings.sweepIntervalMs),
         ...(settlement ? [setInterval(() => void track(pollSettlement, "settlement"), timings.settlementPollMs)] : []),
@@ -329,6 +345,9 @@ export function createPaymentEngine(options: PaymentEngineOptions): PaymentEngin
     async createPayment(input) {
       const amount = normalizeAmount(input.amount);
       normalizeExpiresIn(input.expiresInSeconds);
+      if (input.idempotentId !== undefined && input.idempotentId.trim() === "") {
+        throw new PaymentInputError("invalid_idempotent_id", "idempotentId must not be empty.", "idempotentId");
+      }
       if (input.idempotentId !== undefined) {
         const existing = await store.get(idempotentPaymentId(input.idempotentId));
         if (existing) return sameIdempotentPayment(existing, amount);

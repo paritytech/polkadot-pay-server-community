@@ -69,8 +69,8 @@ pending -> received -> settling -> confirming -> settled
 - `received`: a cheque opened with the payment's key, its id and amount match, and it carries at least one coin. A cheque that arrives for an expired or canceled payment within 48 hours is still accepted, so a payer who paid late does not lose the coins.
 - `settling`: the engine reserves the coins, reads them on chain once, and fails the payment at once if a coin is held by another payment, malformed, repeated, in another currency, at its maximum age, or if the coins are worth less than the amount. Otherwise it claims each coin into its purse.
 - `confirming`: every claim has been seen in a best block. This state normally lasts well under a second.
-- `settled`: at the best block, every purse holds its coin and the value still covers the amount. Final for the engine: the payment is paid and never changes again.
-- `failed`: final. Coins the payment never claimed are released so the payer can use them again.
+- `settled`: at the best block, every purse holds its coin and the value still covers the amount. Final for the engine: the payment is paid and never changes again. The record keeps its coin secrets, so an operator can still collect a claim that a reorganisation dropped later.
+- `failed`: final. Coins the payment never claimed are released so the payer can use them again, and the engine forgets the payment's coin secrets: they are the payer's to spend.
 
 Events: `payment.received`, `payment.settling`, `payment.confirming`, `payment.settled`, `payment.failed`, `payment.expired`, `payment.canceled`. A point of sale hands over goods on `payment.settled`, and may show progress on the earlier ones.
 
@@ -95,9 +95,16 @@ HTTP API, a subset of the Polkadot Pay server's so the existing Odoo and pretix 
 | `GET /pay/:id` | hosted page with the QR code and live status |
 | `GET /healthz` | liveness and chain connection state |
 
-Requests carry `Authorization: Bearer <API_KEY>`. Webhooks go to `WEBHOOK_URL`, signed with `WEBHOOK_SECRET` in the same `payment-processor-signature: t=<unix>,v1=<hmac-sha256 of "t.body">` header the server uses, retried with backoff from an outbox table until delivered.
+Requests carry `Authorization: Bearer <API_KEY>`. Webhooks go to `WEBHOOK_URL`, signed with `WEBHOOK_SECRET` in the same `payment-processor-signature: t=<unix>,v1=<hmac-sha256 of "t.body">` header the server uses, written to an outbox table in the same SQLite transaction that stores the status change (so a crash cannot store the change and lose the webhook), then sent in the background and retried with backoff: seven attempts over about 31 hours, after which the row is marked failed. Delivery is at least once and a retried event can arrive after a later one, so receivers deduplicate on the event id and never move a payment backwards.
 
 Configuration is environment variables only: `NETWORK`, `MASTER_KEY`, `API_KEY`, `DATABASE_PATH`, `PORT`, `WEBHOOK_URL`, `WEBHOOK_SECRET`, `OPERATOR_MNEMONIC` (optional; unset means receive-only), `SETTLEMENT_ACCOUNT_PATH`.
+
+## Known limits of the prototype
+
+- The first cheque that decrypts and matches the payment's id and amount wins, and receiving it destroys the payment's private key. Anyone who has seen the payment link (the QR code on the till, or the hosted page) can publish a cheque with worthless coins: the payment then fails after its claim attempts, and the real payer's cheque is never read. No money is lost, since the real coins stay with the payer, but the payment is spent. The engine does not yet check the coins on chain before it commits to a cheque.
+- A coin that already sits in one of our purses counts as claimed. Within one store `reserveCoins` makes sure only one payment can use it, but the reservation lives in the store: restoring an old copy of the SQLite file, or running two stores on one mnemonic, lets the same coin back a second payment.
+- A payment that is `failed` may have a claim that was broadcast and lands later. The coin then sits in our purse and the payer, who still knows its secret, has no payment for it. There is no refund path (see below).
+- `settled` is not reversed: see "Best block, not finality".
 
 ## Out of scope for the prototype
 

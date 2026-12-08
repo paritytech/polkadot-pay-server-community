@@ -16,7 +16,7 @@ export async function transitionPayment(store: PaymentStore, paymentId: string, 
     if (!before || FINAL_STATUSES.includes(before.status)) return null;
     const decided = decide(structuredClone(before));
     if (!decided) return null;
-    const after = { ...decided, id: before.id, version: before.version + 1 };
+    const after = { ...decided, id: before.id, topicHex: before.topicHex, createdAt: before.createdAt, version: before.version + 1 };
     if (await store.replaceIfVersion(after, before.version)) return { before, after };
   }
   throw new Error(`payment ${paymentId} kept changing under ${MAX_VERSION_CONFLICTS} consecutive writes`);

@@ -10,7 +10,8 @@ const LISTENING_STATUSES: readonly PaymentStatus[] = ["pending", "expired", "can
 
 export function acceptsCheques(record: PaymentRecord, now: number): boolean {
   if (record.privateKeySealed === null || !LISTENING_STATUSES.includes(record.status)) return false;
-  return record.status === "pending" || now < record.expiresAt + LATE_CHEQUE_WINDOW_MS;
+  // A pending payment is not exempt: after a long stop it may be overdue past the window before the sweep expires it.
+  return now < record.expiresAt + LATE_CHEQUE_WINDOW_MS;
 }
 
 function openStatement(record: PaymentRecord, privateKey: Uint8Array, hexStatement: string, log: EngineLogger): PaymentProcessorPaymentDataV1 | null {

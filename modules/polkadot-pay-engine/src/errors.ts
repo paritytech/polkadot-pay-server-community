@@ -3,6 +3,7 @@ export type PaymentInputErrorCode =
   | "invalid_amount"
   | "amount_too_large"
   | "invalid_expires_in"
+  | "invalid_idempotent_id"
   | "idempotency_conflict"
   | "payment_not_cancelable";
 

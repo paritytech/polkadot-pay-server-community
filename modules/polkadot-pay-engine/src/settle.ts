@@ -195,14 +195,26 @@ async function claimCoins(ctx: SettlementContext, record: PaymentRecord): Promis
   ctx.log.info({ event: "settlement_claim_completed", paymentId: record.id, transferredCount: transfers.length });
 }
 
+/**
+ * Gives the payer back every coin this payment never claimed. `failed` is final, so nothing would ever retry a failed
+ * release and the event must not depend on it: an error is logged and the caller goes on to emit.
+ */
+async function releaseUnclaimedCoins(ctx: SettlementContext, failed: PaymentRecord): Promise<void> {
+  try {
+    await ctx.store.releaseCoinsExcept(failed.id, Object.keys(failed.claimTxByCoinAddress));
+  } catch (err) {
+    ctx.log.error({ event: "settlement_coin_release_failed", paymentId: failed.id, err });
+  }
+}
+
 export async function failPayment(ctx: SettlementContext, paymentId: string, message: string): Promise<void> {
   const changed = await ctx.transition(paymentId, (current) =>
     CLAIMING_STATUSES.includes(current.status)
-      ? { ...current, status: "failed", lastError: message, completedAt: ctx.now(), claimAttempts: current.claimAttempts + 1 }
+      ? { ...current, status: "failed", lastError: message, completedAt: ctx.now(), claimAttempts: current.claimAttempts + 1, coinSecretsSealed: null }
       : null,
   );
   if (!changed) return;
-  await ctx.store.releaseCoinsExcept(paymentId, Object.keys(changed.after.claimTxByCoinAddress));
+  await releaseUnclaimedCoins(ctx, changed.after);
   ctx.log.warn({ event: "settlement_failed", paymentId, message });
   await ctx.emit("payment.failed", changed.after);
 }
@@ -213,7 +225,7 @@ async function recordClaimError(ctx: SettlementContext, paymentId: string, err: 
     if (current.status !== "settling") return null;
     const claimAttempts = current.claimAttempts + 1;
     if (claimAttempts >= ctx.maxClaimAttempts) {
-      return { ...current, status: "failed", claimAttempts, lastError: message, completedAt: ctx.now() };
+      return { ...current, status: "failed", claimAttempts, lastError: message, completedAt: ctx.now(), coinSecretsSealed: null };
     }
     return { ...current, claimAttempts, lastError: message };
   });
@@ -222,7 +234,7 @@ async function recordClaimError(ctx: SettlementContext, paymentId: string, err: 
     return null;
   }
   if (changed.after.status === "failed") {
-    await ctx.store.releaseCoinsExcept(paymentId, Object.keys(changed.after.claimTxByCoinAddress));
+    await releaseUnclaimedCoins(ctx, changed.after);
     ctx.log.error({ event: "settlement_failed", paymentId, attempts: changed.after.claimAttempts, err });
     await ctx.emit("payment.failed", changed.after);
     return null;
