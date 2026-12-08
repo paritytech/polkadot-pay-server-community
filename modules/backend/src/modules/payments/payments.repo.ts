@@ -359,10 +359,13 @@ export async function recordSubmittedClaimTxHash(
 
 /**
  * Heartbeats the settlement lease while coin submissions wait for best-block inclusion.
+ * Only extends a lease that is still held: a heartbeat landing just after the claim
+ * parked the payment must not lease it again and hide it from the finality check.
  */
 export async function touchPaymentSettlementLease(db: Database, paymentId: string, now: number): Promise<void> {
   await db.execute(
-    `UPDATE payments SET settling_since = $2 WHERE id = $1 AND status IN ('settling','confirming')`,
+    `UPDATE payments SET settling_since = $2
+     WHERE id = $1 AND status IN ('settling','confirming') AND settling_since IS NOT NULL`,
     [paymentId, now],
   );
 }
