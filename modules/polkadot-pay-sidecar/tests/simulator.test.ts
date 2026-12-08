@@ -8,7 +8,7 @@ import { createSimulatedNetwork, createSimulationApi, type SimulatedNetwork } fr
 const API_KEY = "test-api-key";
 const BASE_URL = "http://sidecar.test";
 const SECRETS = createSecretBox(new Uint8Array(32).fill(7));
-const FAST_TIMINGS = { sweepIntervalMs: 10, settlementPollMs: 10, claimRetryBaseMs: 5, coinDetectWindowMs: 20, coinDetectPollMs: 5 };
+const FAST_TIMINGS = { sweepIntervalMs: 10, settlementPollMs: 10, finalityPollMs: 10, claimRetryBaseMs: 5, coinDetectWindowMs: 20, coinDetectPollMs: 5 };
 const WAITING_DEEPLINK = "polkadotapp://pay/cheque?id=abc123&amount=4.50&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 const running: PaymentEngine[] = [];
@@ -28,7 +28,7 @@ async function waitFor<T>(read: () => Promise<T> | T, done: (value: T) => boolea
 }
 
 async function startSimulation(options: { simulate?: boolean } = {}) {
-  const simulated = createSimulatedNetwork({ includeAfterMs: 20 });
+  const simulated = createSimulatedNetwork({ includeAfterMs: 20, finalizeAfterMs: 40 });
   const store = createMemoryStore();
   const engine = createPaymentEngine({
     network: "simulated",
@@ -69,6 +69,17 @@ describe("simulated network with the real engine", () => {
     const settled = await waitFor(() => engine.getPayment(payment.id), (view) => view?.status === "settled");
     expect(typesFor(events, payment.id)).toEqual(["payment.received", "payment.settling", "payment.confirming", "payment.settled"]);
     expect(settled).toMatchObject({ paidAmount: "4.50", coinCount: 4 });
+  });
+
+  test("confirming lasts until the simulated finality delay has passed", async () => {
+    const { simulated, engine } = await startSimulation();
+    const payment = await engine.createPayment({ amount: "0.05" });
+
+    await simulated.pay(payment.deeplink);
+
+    await waitFor(() => engine.getPayment(payment.id), (view) => view?.status === "confirming");
+    expect((await engine.getPayment(payment.id))?.status).toBe("confirming");
+    await waitFor(() => engine.getPayment(payment.id), (view) => view?.status === "settled");
   });
 
   test("pay rejects links that are not payment links", async () => {

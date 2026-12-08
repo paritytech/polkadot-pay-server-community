@@ -16,6 +16,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const FAST_TIMINGS = {
   sweepIntervalMs: 10,
   settlementPollMs: 10,
+  finalityPollMs: 10,
   claimRetryBaseMs: 5,
   coinDetectWindowMs: 20,
   coinDetectPollMs: 5,
@@ -117,7 +118,6 @@ describe("payment engine", () => {
 
     expect(harness.typesFor(payment.id)).toEqual(["payment.received", "payment.settling", "payment.confirming", "payment.settled"]);
     expect(chain.transfers).toEqual(["coin-1"]);
-    expect(await chain.coinFinality(coin)).toBe("pending");
     const settled = await harness.engine.getPayment(payment.id);
     expect(settled).toMatchObject({ paidAmount: "10.00", coinCount: 1, lastError: null });
     expect(settled?.completedAt).toBe(harness.clock.now);
@@ -281,17 +281,20 @@ describe("payment engine", () => {
     expect(chain.transfers).toEqual(["coin-8", "coin-9"]);
   });
 
-  it("re-claims when a claim has left the best chain before settlement, then settles", async () => {
+  it("re-claims after a reorg reverts a claim, then settles", async () => {
     const chain = new FakeChain();
-    chain.claimsDroppedBeforeBestHeadRead = 1;
+    chain.finality = "pending";
     const harness = await startEngine({ chain });
     const payment = await harness.engine.createPayment({ amount: "1" });
     const coin = coinSecret(10);
     chain.fund(coin, 100n);
     await sendCheque(harness, payment, [coin]);
-    await waitForStatus(harness, payment.id, "settled");
+    await waitForStatus(harness, payment.id, "confirming");
 
-    expect(chain.transfers).toEqual(["coin-10", "coin-10"]);
+    chain.coin(coin).revertNextFinality = true;
+    await waitFor(() => chain.transfers.length === 2);
+    chain.finality = "finalized";
+    await waitForStatus(harness, payment.id, "settled");
 
     expect(harness.typesFor(payment.id)).toEqual([
       "payment.received",
@@ -407,7 +410,7 @@ describe("payment engine", () => {
   it("resumes a received and a confirming payment from the store after a restart", async () => {
     const store = createMemoryStore();
     const chain = new FakeChain();
-    chain.bestHeadReadFailure = new Error("best head unavailable");
+    chain.finality = "pending";
     const receiveOnly = await startEngine({ store });
     const received = await receiveOnly.engine.createPayment({ amount: "1" });
     const receivedCoin = coinSecret(13);
@@ -425,7 +428,7 @@ describe("payment engine", () => {
     await waitForStatus(settling, received.id, "confirming");
     await settling.engine.stop();
 
-    chain.bestHeadReadFailure = null;
+    chain.finality = "finalized";
     const resumed = await startEngine({ store, chain });
     await waitForStatus(resumed, received.id, "settled");
     await waitForStatus(resumed, confirming.id, "settled");
@@ -456,7 +459,7 @@ describe("payment engine", () => {
     await waitForStatus(harness, payment.id, "settled");
     const settled = await harness.store.get(payment.id);
 
-    chain.coin(coin).disposition = "source";
+    chain.coin(coin).revertNextFinality = true;
     const [txHash, hooks] = [...chain.includedHooks][0]!;
     await hooks?.onDropped?.(txHash, "reorged out");
     await expect(harness.engine.cancelPayment(payment.id)).rejects.toMatchObject({ code: "payment_not_cancelable" });

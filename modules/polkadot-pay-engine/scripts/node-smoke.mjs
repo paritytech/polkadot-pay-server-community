@@ -69,7 +69,7 @@ const engine = createPaymentEngine({
   statements,
   chain,
   secrets: createSecretBox(crypto.getRandomValues(new Uint8Array(32))),
-  timings: { sweepIntervalMs: 50, settlementPollMs: 20, claimRetryBaseMs: 10, coinDetectWindowMs: 50, coinDetectPollMs: 10 },
+  timings: { sweepIntervalMs: 50, settlementPollMs: 20, finalityPollMs: 20, claimRetryBaseMs: 10, coinDetectWindowMs: 50, coinDetectPollMs: 10 },
 });
 
 const settled = new Promise((resolve, reject) => {

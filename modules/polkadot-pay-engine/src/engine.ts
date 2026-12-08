@@ -8,7 +8,7 @@ import { PaymentInputError } from "./errors.js";
 import { idempotentPaymentId, newPaymentId } from "./ids.js";
 import { componentLogger, SILENT_LOGGER } from "./logger.js";
 import { acceptsCheques, findCheque } from "./receive.js";
-import { runClaim, settleAtBestBlock, type SettlementContext } from "./settle.js";
+import { confirmFinality, runClaim, type SettlementContext } from "./settle.js";
 import { transitionPayment, type Decide } from "./transition.js";
 import {
   DEFAULT_EXPIRES_IN_SECONDS,
@@ -44,6 +44,7 @@ export interface PaymentEngineOptions {
 export const DEFAULT_ENGINE_TIMINGS: EngineTimings = {
   sweepIntervalMs: 15_000,
   settlementPollMs: 20_000,
+  finalityPollMs: 3_000,
   claimRetryBaseMs: 5_000,
   coinDetectWindowMs: 30_000,
   coinDetectPollMs: 3_000,
@@ -252,8 +253,12 @@ export function createPaymentEngine(options: PaymentEngineOptions): PaymentEngin
     for (const record of await store.listOldestByStatus(["received", "settling"], SETTLEMENT_POLL_BATCH)) {
       if (!jobs.has(record.id) && !retryTimers.has(record.id)) requestClaim(record.id);
     }
+  }
+
+  async function pollFinality(): Promise<void> {
+    if (!settlement) return;
     for (const record of await store.listOldestByStatus(["confirming"], SETTLEMENT_POLL_BATCH)) {
-      if (!jobs.has(record.id)) runExclusive(record.id, () => settleAtBestBlock(settlement, record.id));
+      if (!jobs.has(record.id)) runExclusive(record.id, () => confirmFinality(settlement, record.id));
     }
   }
 
@@ -315,6 +320,7 @@ export function createPaymentEngine(options: PaymentEngineOptions): PaymentEngin
         await resumeListening();
         await track(sweep, "sweep");
         await track(pollSettlement, "settlement");
+        await track(pollFinality, "finality");
       } catch (err) {
         // Leave the engine startable again instead of half running.
         running = false;
@@ -326,7 +332,12 @@ export function createPaymentEngine(options: PaymentEngineOptions): PaymentEngin
       if (!running) return;
       intervals = [
         setInterval(() => void track(sweep, "sweep"), timings.sweepIntervalMs),
-        ...(settlement ? [setInterval(() => void track(pollSettlement, "settlement"), timings.settlementPollMs)] : []),
+        ...(settlement
+          ? [
+              setInterval(() => void track(pollSettlement, "settlement"), timings.settlementPollMs),
+              setInterval(() => void track(pollFinality, "finality"), timings.finalityPollMs),
+            ]
+          : []),
       ];
     },
 

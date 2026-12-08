@@ -48,6 +48,7 @@ export interface SimulatedNetwork {
 
 export interface SimulatedNetworkOptions {
   includeAfterMs: number;
+  finalizeAfterMs: number;
   logger?: EngineLogger;
 }
 
@@ -60,6 +61,7 @@ interface ParsedDeeplink {
 interface SimulatedCoin {
   cents: bigint;
   location: "source" | "purse";
+  includedAtMs: number | null;
 }
 
 const silentLogger: EngineLogger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -164,9 +166,13 @@ export function createSimulatedNetwork(options: SimulatedNetworkOptions): Simula
     connectionState: () => "connected",
   };
 
-  function reading(secret: Uint8Array): CoinReading {
+  function isFinal(coin: SimulatedCoin): boolean {
+    return coin.location === "purse" && coin.includedAtMs !== null && Date.now() >= coin.includedAtMs + options.finalizeAfterMs;
+  }
+
+  function reading(secret: Uint8Array, at: "best" | "finalized"): CoinReading {
     const purse = coins.get(purseAddress(secret));
-    if (purse !== undefined) {
+    if (purse !== undefined && (at === "best" || isFinal(purse))) {
       return { disposition: "purse", planks: purse.cents * PLANKS_PER_CENT };
     }
     const source = coins.get(sourceAddress(secret));
@@ -186,12 +192,14 @@ export function createSimulatedNetwork(options: SimulatedNetworkOptions): Simula
       return coins.get(sourceAddress(secret))?.location === "source";
     },
 
-    async readCoins(secrets): Promise<CoinSnapshot> {
-      return { coins: secrets.map((secret) => reading(secret)), decimals: DECIMALS };
+    async readCoins(secrets, at = "best"): Promise<CoinSnapshot> {
+      return { coins: secrets.map((secret) => reading(secret, at)), decimals: DECIMALS };
     },
 
     async coinFinality(secret): Promise<CoinFinality> {
-      return coins.has(purseAddress(secret)) ? "finalized" : "reverted";
+      const purse = coins.get(purseAddress(secret));
+      if (purse === undefined) return "reverted";
+      return isFinal(purse) ? "finalized" : "pending";
     },
 
     async transferCoin(secret, hooks?: CoinTransferHooks): Promise<CoinTransferResult> {
@@ -204,7 +212,7 @@ export function createSimulatedNetwork(options: SimulatedNetworkOptions): Simula
       await hooks?.onSubmitted?.(txHash);
       await Bun.sleep(options.includeAfterMs);
       coin.location = "purse";
-      coins.set(purseAddress(secret), { cents: coin.cents, location: "purse" });
+      coins.set(purseAddress(secret), { cents: coin.cents, location: "purse", includedAtMs: Date.now() });
       log.info({ event: "SIMULATED coin claim included", coinAddress: address, txHash });
       await hooks?.onIncluded?.(txHash);
       return { status: "transferred", txHash };
@@ -216,7 +224,7 @@ export function createSimulatedNetwork(options: SimulatedNetworkOptions): Simula
   function mintCoins(amount: string): Uint8Array[] {
     return binaryDenominations(cashCents(amount)).map((cents) => {
       const secret = crypto.getRandomValues(new Uint8Array(COIN_SECRET_BYTES));
-      coins.set(sourceAddress(secret), { cents, location: "source" });
+      coins.set(sourceAddress(secret), { cents, location: "source", includedAtMs: null });
       return secret;
     });
   }

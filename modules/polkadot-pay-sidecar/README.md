@@ -36,6 +36,7 @@ Docker, from `modules/`: `docker build -f polkadot-pay-sidecar/Dockerfile -t pol
 | `SETTLEMENT_ACCOUNT_PATH` | empty | Derivation path under the mnemonic |
 | `SIMULATE_NETWORK` | unset | `1` runs against a simulated network, see [Simulated network](#simulated-network) |
 | `SIMULATE_INCLUDE_MS` | `2500` | Simulated delay until a coin claim is included |
+| `SIMULATE_FINALITY_MS` | `5000` | Simulated delay from inclusion until the claim is final |
 
 ## API
 
@@ -95,7 +96,7 @@ SIMULATE_NETWORK=1 bun polkadot-pay-sidecar/src/main.ts
 
 Real: the HTTP API, the payment state machine, the cheque and its encryption, the SQLite file, and the signed webhooks.
 
-Simulated: the statement store (cheques are handed to the engine in memory), the coins (random secrets whose made-up values add up to the amount), and the chain (claims are included after `SIMULATE_INCLUDE_MS`). Nothing leaves the process and nothing is worth anything.
+Simulated: the statement store (cheques are handed to the engine in memory), the coins (random secrets whose made-up values add up to the amount), and the chain (claims are included after `SIMULATE_INCLUDE_MS` and final after `SIMULATE_FINALITY_MS`). Nothing leaves the process and nothing is worth anything.
 
 Extra routes, served only in this mode and open without a key. They also answer cross-origin requests, so any web page open in the browser of the machine that runs the sidecar can mark a pending payment as paid. Do not use this mode where real orders are taken: the sidecar warns at startup when `HOST` is not a loopback address, and it records the network in the SQLite file and refuses to open a file that was used with another one, so a simulated file cannot be mixed with a real one.
 

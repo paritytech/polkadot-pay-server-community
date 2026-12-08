@@ -20,6 +20,7 @@ interface FakeCoin {
   disposition: "missing" | "source" | "purse";
   planks: bigint | null;
   age: number;
+  revertNextFinality: boolean;
 }
 
 export class FakeChain implements SettlementChain {
@@ -30,16 +31,15 @@ export class FakeChain implements SettlementChain {
   readonly transfers: string[] = [];
   readonly includedHooks = new Map<string, CoinTransferHooks | undefined>();
   readonly transferFailures: Error[] = [];
+  finality: "finalized" | "pending" = "finalized";
   alwaysFailTransfers: Error | null = null;
-  claimsDroppedBeforeBestHeadRead = 0;
-  bestHeadReadFailure: Error | null = null;
 
   coinAddress(secret: Uint8Array): string {
     return `coin-${secret[0]}`;
   }
 
   fund(secret: Uint8Array, planks: bigint | null, age = 0): void {
-    this.coins.set(this.coinAddress(secret), { disposition: "source", planks, age });
+    this.coins.set(this.coinAddress(secret), { disposition: "source", planks, age, revertNextFinality: false });
   }
 
   coin(secret: Uint8Array): FakeCoin {
@@ -53,8 +53,6 @@ export class FakeChain implements SettlementChain {
   }
 
   async readCoins(secrets: readonly Uint8Array[]): Promise<CoinSnapshot> {
-    const everyCoinClaimed = secrets.every((secret) => this.coins.get(this.coinAddress(secret))?.disposition === "purse");
-    if (everyCoinClaimed && this.bestHeadReadFailure) throw this.bestHeadReadFailure;
     const coins = secrets.map((secret): CoinReading => {
       const coin = this.coins.get(this.coinAddress(secret));
       if (!coin || coin.disposition === "missing") return { disposition: "missing" };
@@ -65,7 +63,14 @@ export class FakeChain implements SettlementChain {
   }
 
   async coinFinality(secret: Uint8Array): Promise<CoinFinality> {
-    return this.coin(secret).disposition === "purse" ? "pending" : "reverted";
+    const coin = this.coin(secret);
+    if (coin.revertNextFinality) {
+      coin.revertNextFinality = false;
+      coin.disposition = "source";
+      return "reverted";
+    }
+    if (coin.disposition !== "purse") return "reverted";
+    return this.finality;
   }
 
   async transferCoin(secret: Uint8Array, hooks?: CoinTransferHooks): Promise<CoinTransferResult> {
@@ -77,10 +82,6 @@ export class FakeChain implements SettlementChain {
     const txHash = `0x${this.transfers.length.toString(16).padStart(4, "0")}`;
     this.includedHooks.set(txHash, hooks);
     await hooks?.onIncluded?.(txHash);
-    if (this.claimsDroppedBeforeBestHeadRead > 0) {
-      this.claimsDroppedBeforeBestHeadRead -= 1;
-      this.coin(secret).disposition = "source";
-    }
     return { status: "transferred", txHash };
   }
 
