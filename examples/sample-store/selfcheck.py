@@ -217,7 +217,7 @@ def run_checks():
     check("paid page shows order-paid block", 'id="order-paid"' in paid_page)
     check("paid page says Order confirmed", "Order confirmed" in paid_page)
     check("paid page says Paid 6.00 CASH", "Paid 6.00 CASH" in paid_page)
-    check("paid page hides the QR", "<img" not in paid_page)
+    check("paid page hides the QR", qr_url not in paid_page and "Payment QR code" not in paid_page)
 
     late = event_body("evt_5", "payment.failed", order_id)
     post_webhook(late, sign(late))

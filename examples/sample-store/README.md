@@ -32,7 +32,7 @@ SIDECAR_API_KEY=$API_KEY WEBHOOK_SECRET=$WEBHOOK_SECRET \
   python3 examples/sample-store/store.py
 ```
 
-Open `http://localhost:8800/demo`: the shop on the left, the simulated Polkadot App on the right. Add items, press Checkout, then pay the pending payment in the phone. The order page steps through the payment and ends on a confirmation.
+Open `http://localhost:8800/demo`: the shop on the left, the simulated Polkadot App on the right. Add items, press Checkout, enter a name, place the order, then pay the pending payment in the phone. The order page steps through the payment and ends on a confirmation.
 
 `http://localhost:8800/` is the shop alone. Without `SIMULATED_APP=1`, `/demo` shows the shop and a note to scan the QR code with a real phone, which needs a sidecar running against a real network.
 
@@ -53,3 +53,7 @@ Open `http://localhost:8800/demo`: the shop on the left, the simulated Polkadot 
 ```sh
 python3 examples/sample-store/selfcheck.py
 ```
+
+## Look and assets
+
+The shop is one Python file with inline CSS. Product and hero photos are in `static/` and are listed in `CREDITS.md`. The pages load the Fraunces and Figtree fonts from Google Fonts and fall back to local serif and sans-serif fonts when offline.
