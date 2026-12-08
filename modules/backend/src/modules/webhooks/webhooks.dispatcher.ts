@@ -3,6 +3,7 @@
 import { open } from "../../lib/crypto";
 import type { Database } from "../../db/client";
 import {
+  claimWebhookDelivery,
   listDueWebhookDeliveries,
   markWebhookDeliveryFailed,
   markWebhookDeliveryRetry,
@@ -10,6 +11,9 @@ import {
   WEBHOOK_DELIVERIES_CHANNEL,
 } from "./webhooks.repo";
 import { signPayload } from "./webhooks.sign";
+
+/** How long a delivery stays claimed by the instance sending it; longer than the 10 s request timeout. */
+const DELIVERY_LEASE_MS = 30_000;
 
 const RETRY_DELAYS_MS = [0, 30_000, 120_000, 600_000, 3_600_000, 21_600_000, 86_400_000] as const;
 
@@ -59,13 +63,22 @@ export class WebhookDispatcher {
     }
     this.running = true;
     try {
+      // A full batch means more may be due; keep going as long as a round finds deliveries this flush hasn't tried.
+      const tried = new Set<string>();
+      let moreDue: boolean;
       do {
         this.flushAgain = false;
-        const due = await listDueWebhookDeliveries(this.db, now ?? Date.now(), this.batchSize);
-        for (const delivery of due) {
+        const cutoff = now ?? Date.now();
+        const due = await listDueWebhookDeliveries(this.db, cutoff, this.batchSize);
+        const fresh = due.filter((delivery) => !tried.has(delivery.id));
+        for (const delivery of fresh) {
+          tried.add(delivery.id);
+          // Every instance wakes on the same notification; only the one that claims a delivery sends it.
+          if (!(await claimWebhookDelivery(this.db, delivery.id, cutoff, Date.now() + DELIVERY_LEASE_MS))) continue;
           await this.deliverOne(delivery.id, delivery.endpoint_url, delivery.endpoint_secret_enc, delivery.event_payload, delivery.attempt_count);
         }
-      } while (this.flushAgain);
+        moreDue = due.length === this.batchSize && fresh.length > 0;
+      } while (this.flushAgain || moreDue);
     } finally {
       this.running = false;
     }

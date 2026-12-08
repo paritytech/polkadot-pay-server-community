@@ -95,6 +95,43 @@ describe("WebhookDispatcher", () => {
     expect(JSON.parse(delivery.body).type).toBe("payment.received");
   });
 
+  it("sends each delivery once when two dispatcher instances flush together, and drains more than one batch", async () => {
+    const db = await createTestDatabase("webhook_claim");
+    const { merchant } = await seedMerchantWithKey(db, "Webhook Merchant");
+    const received: string[] = [];
+    const server = Bun.serve({
+      port: 10095,
+      async fetch(request) {
+        received.push(JSON.parse(await request.text()).data.object.id);
+        return new Response("ok", { status: 200 });
+      },
+    });
+    await createWebhookEndpoint(db, {
+      id: webhookEndpointId(),
+      merchant_id: merchant.id,
+      url: "http://127.0.0.1:10095/hook",
+      events: JSON.stringify(["payment.received"]),
+      secret_enc: seal(new TextEncoder().encode("whsec_test_secret")),
+      status: "enabled",
+      created_at: Date.now(),
+      deleted_at: null,
+    });
+    const events = new EventsService();
+    const ids = ["pay_a", "pay_b", "pay_c", "pay_d", "pay_e"];
+    for (const id of ids) await events.emit(db, merchant.id, "payment.received", samplePayment(id), id);
+
+    // Batches of two: five deliveries need three rounds of one flush.
+    const first = new WebhookDispatcher(db, 3_600_000, 2);
+    const second = new WebhookDispatcher(db, 3_600_000, 2);
+    try {
+      await Promise.all([first.flushDue(), second.flushDue()]);
+    } finally {
+      server.stop(true);
+    }
+
+    expect([...received].sort()).toEqual(ids);
+  });
+
   it("delivers an event as soon as its transaction commits, and never one that rolled back", async () => {
     const db = await createTestDatabase("webhook_immediate");
     const { merchant } = await seedMerchantWithKey(db, "Webhook Merchant");

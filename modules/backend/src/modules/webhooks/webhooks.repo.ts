@@ -211,6 +211,19 @@ export async function listDueWebhookDeliveries(db: Database, now: number, limit:
   );
 }
 
+/**
+ * Takes a due delivery for this process by pushing its next attempt out to `leaseUntil`. False when another
+ * dispatcher instance took it first; if this process dies mid-send the delivery is due again once the lease passes.
+ */
+export async function claimWebhookDelivery(db: Database, deliveryId: string, now: number, leaseUntil: number): Promise<boolean> {
+  const result = await db.execute(
+    `UPDATE webhook_deliveries SET next_attempt_at = $3
+     WHERE id = $1 AND status = 'pending' AND next_attempt_at <= $2`,
+    [deliveryId, now, leaseUntil],
+  );
+  return result.count === 1;
+}
+
 export async function markWebhookDeliverySuccess(
   db: Database,
   deliveryId: string,
