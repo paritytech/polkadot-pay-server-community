@@ -95,10 +95,6 @@ function installFakes(): Fakes {
     getWsProvider: () => ({ url: "ws://fake" }),
   }));
 
-  mock.module("../src/modules/settlement/coinage/general-tx.ts", () => ({
-    buildGeneralTransaction: () => FAKE_EXTRINSIC,
-  }));
-
   return {
     setCoinPresence(response): void {
       coinExistsResponse = response;
@@ -152,6 +148,7 @@ async function startTransfer(hooks?: {
     mnemonic: MNEMONIC,
     accountPath: ACCOUNT_PATH,
     inclusionTimeoutMs: INCLUSION_TIMEOUT_MS,
+    buildTransaction: () => FAKE_EXTRINSIC,
   });
   const result = chain.transferCoin(COIN, hooks);
   const subject = await fakes.awaitSubject();
@@ -320,5 +317,20 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
       INCLUDED_TX_HASH,
       "coin transfer dropped from the best-block chain",
     );
+  });
+});
+
+describe("createSettlementChain — coinFinality", () => {
+  const chain = () => createSettlementChain({ rpcUrl: "ws://fake", mnemonic: MNEMONIC, accountPath: ACCOUNT_PATH });
+
+  it("is final once the purse holds the coin, even if the payer put another coin on the source address", async () => {
+    // The fake reports a coin at every address: the purse and the re-filled source.
+    fakes.setCoinPresence({ instance_id: 0, value: 0, age: 1 });
+    expect(await chain().coinFinality(COIN)).toBe("finalized");
+  });
+
+  it("reports a claim the purse no longer holds as reverted", async () => {
+    fakes.setCoinPresence(undefined);
+    expect(await chain().coinFinality(COIN)).toBe("reverted");
   });
 });
