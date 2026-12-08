@@ -87,6 +87,19 @@ export const payments = pgTable(
   ],
 );
 
+/** One coin may back only one payment: the primary key is the ownership claim. */
+export const paymentCoins = pgTable(
+  "payment_coins",
+  {
+    coinAddress: text("coin_address").primaryKey(),
+    paymentId: text("payment_id")
+      .notNull()
+      .references(() => payments.id),
+    createdAt: TIMESTAMP("created_at").notNull(),
+  },
+  (table) => [index("idx_payment_coins_payment").on(table.paymentId)],
+);
+
 export const webhookEndpoints = pgTable("webhook_endpoints", {
   id: text("id").primaryKey(),
   merchantId: text("merchant_id")

@@ -12,7 +12,7 @@ import { logger } from "../../lib/logger";
 import { buildGeneralTransaction } from "./coinage/general-tx";
 import { blake2_256 } from "./coinage/scale";
 import { deriveSettlementAddress } from "./settlement.mnemonic";
-import { denominationPlanks } from "./settlement.value";
+import { exactDenominationPlanks } from "./settlement.value";
 
 const log = logger.child({ component: "settlement_chain" });
 
@@ -166,7 +166,7 @@ export type CoinReading =
   | { disposition: "purse"; planks: bigint | null };
 
 export type CoinSnapshot = {
-  /** Same order as the supplied secrets; null planks means an unsupported Coinage instance. */
+  /** Same order as the supplied secrets; null planks means an unsupported Coinage instance or a denomination that is not an exact number of planks. */
   coins: CoinReading[];
   decimals: number;
 };
@@ -190,7 +190,12 @@ export interface SettlementChain {
   coinAddress(coinSecret: Uint8Array): string;
   /** True when the coin still exists on-chain (owned, unspent) and can be claimed. */
   coinPresent(coinSecret: Uint8Array): Promise<boolean>;
-  /** Read ownership, value and source age at one block; count a coin at its source or its purse, never both. */
+  /**
+   * Read ownership, value and source age at one block. A coin counts at its purse
+   * when the purse holds one, else at its source, never both: the payer knows the
+   * source address and can refill it after our claim, which must not hide the
+   * purse holding (finality re-checks rely on seeing `purse`).
+   */
   readCoins(coinSecrets: readonly Uint8Array[], at?: "best" | "finalized"): Promise<CoinSnapshot>;
   /** Whether this coin's claim into its purse is final; see `CoinFinality`. */
   coinFinality(coinSecret: Uint8Array): Promise<CoinFinality>;
@@ -296,10 +301,12 @@ export function createSettlementChain(options: {
         Assets.Metadata.getValue(instance.asset_id, point) as Promise<{ decimals: number }>,
         Promise.all(coinSecrets.map(async (secret): Promise<CoinReading> => {
           const publicKey = sr25519.getPublicKey(coinSecretToEd25519Bytes(secret));
-          const source = await Coinage.CoinsByOwner.getValue(ss58Address(publicKey), point) as StoredCoin | undefined;
-          const coin = source ?? await Coinage.CoinsByOwner.getValue(purseAccountFor(publicKey), point) as StoredCoin | undefined;
+          const purse = await Coinage.CoinsByOwner.getValue(purseAccountFor(publicKey), point) as StoredCoin | undefined;
+          const source = purse ? undefined : await Coinage.CoinsByOwner.getValue(ss58Address(publicKey), point) as StoredCoin | undefined;
+          const coin = purse ?? source;
           if (!coin) return { disposition: "missing" };
-          const planks = coin.instance_id === coinageInstanceId ? denominationPlanks(instance.asset_unit, coin.value) : null;
+          // A denomination that is not an exact number of planks is as unsupported as a foreign instance.
+          const planks = coin.instance_id === coinageInstanceId ? exactDenominationPlanks(instance.asset_unit, coin.value) : null;
           return source ? { disposition: "source", planks, age: source.age } : { disposition: "purse", planks };
         })),
       ]);

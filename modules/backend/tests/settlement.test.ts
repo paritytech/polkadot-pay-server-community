@@ -10,11 +10,13 @@ import { COIN_SECRET_BYTES } from "../src/modules/payments/v1/wire/codec.ts";
 import {
   findPaymentByIdAnyMerchant,
   insertPayment,
+  leasePaymentForSettlement,
   listUnclaimedPaymentsForSettlement,
   markPaymentSettled,
   parkConfirmingPayment,
   reclaimStalePaymentSettlements,
   recordIncludedPaymentCoin,
+  reservePaymentCoins,
   storeCanceledPaymentCoins,
   updatePaymentCompletion,
 } from "../src/modules/payments/payments.repo.ts";
@@ -67,6 +69,7 @@ interface FakeChainOptions {
   ageFor?: (coinSecret: Uint8Array) => number;
   planksFor?: (coinSecret: Uint8Array, at: "best" | "finalized") => bigint | null;
   dispositionHold?: Promise<void>;
+  coinAddressError?: (coinSecret: Uint8Array) => Error | undefined;
   finalityFor?: (coinSecret: Uint8Array) => CoinFinality;
 }
 
@@ -157,6 +160,8 @@ class FakeSettlementChain implements SettlementChain {
   }
 
   coinAddress(coinSecret: Uint8Array): string {
+    const failure = this.options.coinAddressError?.(coinSecret);
+    if (failure) throw failure;
     return `coin-${Buffer.from(coinSecret.subarray(0, 4)).toString("hex")}`;
   }
 
@@ -1405,5 +1410,207 @@ describe("SettlementWorker state machine", () => {
     expect(finalState?.status).toBe("settled");
     expect(finalState?.claim_tx_hash).toBe(otherWorkerTxHash);
     expect(finalState?.claim_included_coins).toEqual({ [coinAddress]: otherWorkerTxHash });
+  });
+});
+
+async function reservedCoinAddresses(db: Database, paymentId: string): Promise<string[]> {
+  const rows = await db.query<{ coin_address: string }>(
+    "SELECT coin_address FROM payment_coins WHERE payment_id = $1 ORDER BY coin_address",
+    [paymentId],
+  );
+  return rows.map((row) => row.coin_address);
+}
+
+describe("one coin backs only one payment", () => {
+  const REUSED = "Payment includes a coin already used for another payment";
+
+  it("fails a payment that resends a coin already claimed by a settled payment, without any chain work", async () => {
+    const db = await createTestDatabase("settle_coin_replay");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coin = makeCoinSecret(7);
+    const first = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    let claimed = false;
+    // After the first claim the coin sits in its purse, which would otherwise settle the replay for free.
+    const chain = new FakeSettlementChain({ dispositionFor: () => (claimed ? "purse" : "source") });
+    const emitted: [string, string][] = [];
+    const worker = createSettlementWorker(db, {
+      queue: inlineQueue(db, chain, 5, async (id, type) => { emitted.push([id, type]); }),
+      leaseMs: 60_000,
+    });
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, first.id))?.status).toBe("settled");
+    claimed = true;
+    const readsBefore = chain.coinDispositionCalls;
+
+    const replay = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    await worker.tick();
+
+    const updated = await findPaymentByIdAnyMerchant(db, replay.id);
+    expect(updated?.status).toBe("failed");
+    expect(updated?.claim_last_error).toBe(REUSED);
+    expect(chain.callCount).toBe(1);
+    expect(chain.coinDispositionCalls).toBe(readsBefore);
+    expect(emitted.filter(([id]) => id === replay.id).map(([, type]) => type)).toEqual(["payment.settling", "payment.failed"]);
+    expect(await reservedCoinAddresses(db, first.id)).toEqual([chain.coinAddress(coin)]);
+    expect(await reservedCoinAddresses(db, replay.id)).toEqual([]);
+  });
+
+  it("lets exactly one of two payments holding the same coin settle when they race", async () => {
+    const db = await createTestDatabase("settle_coin_race");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coin = makeCoinSecret(7);
+    const a = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    const b = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    const chain = new FakeSettlementChain();
+    const queue = inlineQueue(db, chain, 5);
+
+    await Promise.all([queue.enqueue(a.id), queue.enqueue(b.id)]);
+    await createSettlementWorker(db, { queue, leaseMs: 60_000 }).tick();
+
+    const statuses = [(await findPaymentByIdAnyMerchant(db, a.id))!, (await findPaymentByIdAnyMerchant(db, b.id))!];
+    expect(statuses.map((row) => row.status).sort()).toEqual(["failed", "settled"]);
+    expect(statuses.find((row) => row.status === "failed")?.claim_last_error).toBe(REUSED);
+    expect(chain.callCount).toBe(1);
+  });
+
+  it("releases the coins of a payment that failed before claiming them", async () => {
+    const db = await createTestDatabase("settle_coin_release");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coin = makeCoinSecret(7);
+    const underpaid = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    let planks = 500_000n;
+    const chain = new FakeSettlementChain({ planksFor: () => planks });
+    const worker = createSettlementWorker(db, { queue: inlineQueue(db, chain, 5), leaseMs: 60_000 });
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, underpaid.id))?.status).toBe("failed");
+    expect(await reservedCoinAddresses(db, underpaid.id)).toEqual([]);
+
+    planks = 1_000_000n;
+    const retry = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    await worker.tick();
+
+    expect((await findPaymentByIdAnyMerchant(db, retry.id))?.status).toBe("settled");
+    expect(chain.callCount).toBe(1);
+  });
+
+  it("keeps coins recorded as included reserved when the payment fails after a partial claim", async () => {
+    const db = await createTestDatabase("settle_coin_partial");
+    const { merchant } = await seedMerchantWithKey(db);
+    const claimedCoin = makeCoinSecret(7);
+    const strandedCoin = makeCoinSecret(11);
+    const payment = await insertCompletedPayment(db, merchant.id, seal(concat([claimedCoin, strandedCoin])), 2, "1.00");
+    const chain = new FakeSettlementChain({
+      planksFor: () => 500_000n,
+      failWithFor: (coin) => (coin[0] === strandedCoin[0] ? new Error("coin transfer rejected: CoinTooOld (36)") : undefined),
+    });
+    await createSettlementWorker(db, { queue: inlineQueue(db, chain, 1), leaseMs: 60_000 }).tick();
+
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("failed");
+    expect(await reservedCoinAddresses(db, payment.id)).toEqual([chain.coinAddress(claimedCoin)]);
+  });
+
+  it("does not block a retry of the same payment with its own reservation", async () => {
+    const db = await createTestDatabase("settle_coin_retry");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coin = makeCoinSecret(7);
+    const payment = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    let firstSubmission = true;
+    const chain = new FakeSettlementChain({
+      failWithFor: () => {
+        if (!firstSubmission) return;
+        firstSubmission = false;
+        return new Error("coin transfer rejected: NoCoin (35)");
+      },
+    });
+    const worker = createSettlementWorker(db, { queue: inlineQueue(db, chain, 5), leaseMs: 60_000 });
+
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("settling");
+    expect(await reservedCoinAddresses(db, payment.id)).toEqual([chain.coinAddress(coin)]);
+
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("settled");
+    expect(await reservedCoinAddresses(db, payment.id)).toEqual([chain.coinAddress(coin)]);
+  });
+
+  it("reserves coins idempotently and reports only coins owned by another payment", async () => {
+    const db = await createTestDatabase("settle_coin_reserve_repo");
+    const { merchant } = await seedMerchantWithKey(db);
+    const a = await insertCompletedPayment(db, merchant.id, seal(makeCoinSecret(7)), 1, "1.00");
+    const b = await insertCompletedPayment(db, merchant.id, seal(makeCoinSecret(11)), 1, "1.00");
+
+    expect(await reservePaymentCoins(db, a.id, ["coin-a", "coin-b"], 1)).toEqual([]);
+    expect(await reservePaymentCoins(db, a.id, ["coin-a", "coin-b"], 2)).toEqual([]);
+    expect(await reservePaymentCoins(db, b.id, ["coin-b", "coin-c"], 3)).toEqual(["coin-b"]);
+    expect(await reservePaymentCoins(db, b.id, [], 4)).toEqual([]);
+  });
+
+  it("fails a legacy confirming payment at finality when its coin belongs to another payment", async () => {
+    const db = await createTestDatabase("settle_coin_legacy_conflict");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coin = makeCoinSecret(7);
+    const owner = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    const chain = new FakeSettlementChain();
+    const emitted: string[] = [];
+    const queue = inlineQueue(db, chain, 5, async (_id, type) => { emitted.push(type); });
+    await createSettlementWorker(db, { queue, leaseMs: 60_000 }).tick();
+    expect((await findPaymentByIdAnyMerchant(db, owner.id))?.status).toBe("settled");
+
+    // A row parked as `confirming` before reservations existed: coin recorded as included, nothing reserved.
+    const legacy = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    await leasePaymentForSettlement(db, legacy.id, Date.now());
+    await recordIncludedPaymentCoin(db, legacy.id, chain.coinAddress(coin), "reconciled:absent-on-chain");
+    expect(await parkConfirmingPayment(db, legacy.id, null, Date.now())).toBe("settling");
+    emitted.length = 0;
+
+    await queue.confirmFinality(legacy.id);
+
+    const updated = await findPaymentByIdAnyMerchant(db, legacy.id);
+    expect(updated?.status).toBe("failed");
+    expect(updated?.claim_last_error).toBe(REUSED);
+    expect(emitted).toEqual(["payment.failed"]);
+  });
+
+  it("reserves the coins of a legacy confirming payment when it settles at finality", async () => {
+    const db = await createTestDatabase("settle_coin_legacy_settle");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coin = makeCoinSecret(7);
+    const chain = new FakeSettlementChain();
+    const legacy = await insertCompletedPayment(db, merchant.id, seal(coin), 1, "1.00");
+    await leasePaymentForSettlement(db, legacy.id, Date.now());
+    await recordIncludedPaymentCoin(db, legacy.id, chain.coinAddress(coin), "0xabc");
+    expect(await parkConfirmingPayment(db, legacy.id, "0xabc", Date.now())).toBe("settling");
+
+    await inlineQueue(db, chain, 5).confirmFinality(legacy.id);
+
+    expect((await findPaymentByIdAnyMerchant(db, legacy.id))?.status).toBe("settled");
+    expect(await reservedCoinAddresses(db, legacy.id)).toEqual([chain.coinAddress(coin)]);
+  });
+});
+
+describe("unclaimable coins fail the payment at once", () => {
+  it("fails a malformed coin secret on the first attempt without retrying or touching the chain", async () => {
+    const db = await createTestDatabase("settle_malformed_coin");
+    const { merchant } = await seedMerchantWithKey(db);
+    const payment = await insertCompletedPayment(db, merchant.id, seal(makeCoinSecret(7)), 1, "1.00");
+    const chain = new FakeSettlementChain({
+      coinAddressError: () => new RangeError("coin secret scalar overflows 32 bytes"),
+    });
+    const emitted: string[] = [];
+    const worker = createSettlementWorker(db, {
+      queue: inlineQueue(db, chain, 5, async (_id, type) => { emitted.push(type); }),
+      leaseMs: 60_000,
+    });
+
+    await worker.tick();
+
+    const updated = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(updated?.status).toBe("failed");
+    expect(updated?.claim_last_error).toBe("Payment includes a malformed coin");
+    expect(updated?.claim_attempts).toBe(1);
+    expect(updated?.settling_since).toBeNull();
+    expect(chain.coinDispositionCalls).toBe(0);
+    expect(chain.callCount).toBe(0);
+    expect(emitted).toEqual(["payment.settling", "payment.failed"]);
   });
 });

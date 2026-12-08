@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
 import { expect, it } from "bun:test";
-import { denominationPlanks, formatPlanks } from "../src/modules/settlement/settlement.value";
+import { denominationPlanks, exactDenominationPlanks, formatPlanks } from "../src/modules/settlement/settlement.value";
 
 it.each([
   [[8, 7, 5, 6, 5, 9, 9, 6], 16_000_000n, "16.00"],
@@ -15,4 +15,10 @@ it.each([
 it("converts negative exponents without rounding away fractional cents", () => {
   expect(formatPlanks(denominationPlanks(10_000n, -4), 6)).toBe("0.000625");
   expect(() => denominationPlanks(10_000n, -5)).toThrow("cannot be represented exactly");
+});
+
+it("reports an inexact negative exponent as null instead of throwing", () => {
+  expect(exactDenominationPlanks(10_000n, -4)).toBe(625n);
+  expect(exactDenominationPlanks(10_000n, -5)).toBeNull();
+  expect(exactDenominationPlanks(10_000n, 3)).toBe(80_000n);
 });

@@ -14,6 +14,7 @@ import {
   releasePaymentSettlement,
   removeIncludedPaymentCoin,
   reopenConfirmingPayment,
+  reservePaymentCoins,
   touchPaymentSettlementLease,
 } from "../../modules/payments/payments.repo";
 import type { PaymentRecord } from "../../modules/payments/payments.types";
@@ -62,6 +63,28 @@ async function failClaim(deps: FinalityDeps, paymentId: string, message: string,
   if (!(await failPaymentSettlement(deps.db, paymentId, message))) return;
   log.warn({ event: "settlement_claim_failed", paymentId, reason, message });
   await emitSettlementEvent(deps, paymentId, "payment.failed");
+}
+
+/** Null when a coin secret cannot be turned into an address; retrying cannot fix that. */
+function deriveCoinAddresses(chain: SettlementChain, coins: readonly Uint8Array[]): string[] | null {
+  try {
+    return coins.map((coin) => chain.coinAddress(coin));
+  } catch (err) {
+    log.warn({ event: "settlement_coin_address_derivation_failed", err });
+    return null;
+  }
+}
+
+/**
+ * One coin may back only one payment. Reserves this payment's coins and fails it
+ * when any is already reserved by another payment; returns false in that case.
+ */
+async function reserveCoinsOrFail(deps: FinalityDeps, payment: PaymentRecord, coinAddresses: string[]): Promise<boolean> {
+  const taken = await reservePaymentCoins(deps.db, payment.id, coinAddresses, Date.now());
+  if (taken.length === 0) return true;
+  log.warn({ event: "settlement_claim_coin_reused", paymentId: payment.id, coinAddresses: taken });
+  await failClaim(deps, payment.id, "Payment includes a coin already used for another payment", "coin_reused");
+  return false;
 }
 
 function checkCoinValue(payment: PaymentRecord, snapshot: CoinSnapshot): { error: string } | { excess: boolean; worth: string } {
@@ -165,7 +188,11 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
 
   const coins = splitSealedCoins(payment.coins_enc);
   const inclusionSet = payment.claim_included_coins;
-  const coinAddresses = coins.map((coin) => chain.coinAddress(coin));
+  const coinAddresses = deriveCoinAddresses(chain, coins);
+  if (!coinAddresses) {
+    await failClaim(deps, payment.id, "Payment includes a malformed coin", "coin_malformed");
+    return;
+  }
   if (new Set(coinAddresses).size !== coins.length) {
     await failClaim(deps, payment.id, "Payment includes the same coin more than once");
     return;
@@ -192,6 +219,7 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
     }, deps.leaseHeartbeatMs);
 
     try {
+      if (!(await reserveCoinsOrFail(deps, payment, coinAddresses))) return;
       const detectDeadline = Date.now() + (deps.coinDetectWindowMs ?? 30_000);
       let snapshot: CoinSnapshot;
       while (true) {
@@ -386,8 +414,19 @@ export async function confirmPaymentFinality(deps: FinalityDeps, paymentId: stri
   if (!payment || payment.status !== "confirming" || payment.settling_since !== null || !payment.coins_enc) return;
 
   const coins = splitSealedCoins(payment.coins_enc);
+  const coinAddresses = deriveCoinAddresses(chain, coins);
+  if (!coinAddresses) {
+    await failClaim(deps, payment.id, "Payment includes a malformed coin", "coin_malformed");
+    return;
+  }
+  // Reachable for `confirming` rows parked before the duplicate check existed.
+  if (new Set(coinAddresses).size !== coins.length) {
+    await failClaim(deps, payment.id, "Payment includes the same coin more than once");
+    return;
+  }
+
   const readings = await Promise.all(coins.map(async (coin) => ({ coin, finality: await chain.coinFinality(coin) })));
-  const reverted = readings.filter((reading) => reading.finality === "reverted").map((reading) => chain.coinAddress(reading.coin));
+  const reverted = readings.flatMap((reading, index) => (reading.finality === "reverted" ? [coinAddresses[index]!] : []));
   if (reverted.length > 0) {
     for (const coinAddress of reverted) {
       const txHash = payment.claim_included_coins[coinAddress];
@@ -404,16 +443,14 @@ export async function confirmPaymentFinality(deps: FinalityDeps, paymentId: stri
   // reorganization can replace a coin, and older confirming payments had no preflight.
   const snapshot = await chain.readCoins(coins, "finalized");
   if (snapshot.coins.some((coin) => coin.disposition !== "purse")) return;
-  if (new Set(coins.map((coin) => chain.coinAddress(coin))).size !== coins.length) {
-    await failClaim(deps, payment.id, "Payment includes the same coin more than once");
-    return;
-  }
   const valuation = checkCoinValue(payment, snapshot);
   if ("error" in valuation) {
     await failClaim(deps, payment.id, valuation.error);
     return;
   }
 
+  // Rows parked before coin reservations existed hold none yet.
+  if (!(await reserveCoinsOrFail(deps, payment, coinAddresses))) return;
   if (!(await markPaymentSettled(db, payment.id, Date.now()))) return;
   log.info({ event: "settlement_claim_settled", paymentId: payment.id, coinCount: coins.length });
   await emitSettlementEvent(deps, payment.id, "payment.settled");

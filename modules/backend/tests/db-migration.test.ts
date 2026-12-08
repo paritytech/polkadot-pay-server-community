@@ -403,12 +403,13 @@ describe("schema migration", () => {
       .sort();
     expect(fkSignatures).toEqual([
       "api_keys->merchants",
+      "payment_coins->payments",
       "payments->merchants",
       "webhook_deliveries->events",
       "webhook_deliveries->webhook_endpoints",
       "webhook_endpoints->merchants",
     ]);
-    expect(foreignKeys).toHaveLength(5);
+    expect(foreignKeys).toHaveLength(6);
     expect(foreignKeys.some((row) => row.source_table === "events")).toBe(false);
 
     for (const fk of LEGACY_FK_DEFINITIONS) {

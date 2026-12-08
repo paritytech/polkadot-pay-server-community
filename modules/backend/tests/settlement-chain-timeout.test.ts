@@ -32,6 +32,7 @@ interface CoinageApi {
 
 interface Fakes {
   setCoinPresence: (response: unknown) => void;
+  setCoinResolver: (resolve: (address: string) => unknown) => void;
   presenceCalls: () => number;
   lastPresenceOptions: () => unknown;
   resetCallCount: () => void;
@@ -42,6 +43,7 @@ const FAKE_EXTRINSIC = new Uint8Array([0xaa, 0xbb]);
 
 function installFakes(): Fakes {
   let coinExistsResponse: unknown = undefined;
+  let coinResolver: ((address: string) => unknown) | undefined;
   let getValueCallCount = 0;
   let getValueOptions: unknown;
   let subjectResolver: ((subject: Subject<WatchEvent>) => void) | undefined;
@@ -50,10 +52,10 @@ function installFakes(): Fakes {
     query: {
       Coinage: {
         CoinsByOwner: {
-          async getValue(_address: string, options?: unknown): Promise<unknown> {
+          async getValue(address: string, options?: unknown): Promise<unknown> {
             getValueCallCount += 1;
             getValueOptions = options;
-            return coinExistsResponse;
+            return coinResolver ? coinResolver(address) : coinExistsResponse;
           },
         },
         Instances: { getValue: async () => ({ asset_id: 1, asset_unit: 1_000_000n }) },
@@ -114,7 +116,11 @@ function installFakes(): Fakes {
 
   return {
     setCoinPresence(response): void {
+      coinResolver = undefined;
       coinExistsResponse = response;
+    },
+    setCoinResolver(resolve): void {
+      coinResolver = resolve;
     },
     presenceCalls(): number {
       return getValueCallCount;
@@ -229,20 +235,56 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
   });
 
   it("reads the source coin's age and value together at the best block", async () => {
-    fakes.setCoinPresence({ instance_id: 0, value: -1, age: 16 });
     const chain = createSettlementChain({
       rpcUrl: "ws://fake",
       mnemonic: MNEMONIC,
       accountPath: ACCOUNT_PATH,
       coinMaximumAge: 16,
     });
+    const source = chain.coinAddress(COIN);
+    fakes.setCoinResolver((address) => (address === source ? { instance_id: 0, value: -1, age: 16 } : undefined));
 
     expect(await chain.readCoins([COIN])).toEqual({
       decimals: 6,
       coins: [{ disposition: "source", planks: 500_000n, age: 16 }],
     });
-    expect(fakes.presenceCalls()).toBe(1);
+    expect(fakes.presenceCalls()).toBe(2);
     expect(fakes.lastPresenceOptions()).toEqual({ at: "0x01" });
+    await chain.close();
+  });
+
+  it("reports the purse holding even when the payer refilled the source address", async () => {
+    const chain = createSettlementChain({
+      rpcUrl: "ws://fake",
+      mnemonic: MNEMONIC,
+      accountPath: ACCOUNT_PATH,
+      coinMaximumAge: 16,
+    });
+    const source = chain.coinAddress(COIN);
+    fakes.setCoinResolver((address) =>
+      address === source ? { instance_id: 0, value: 3, age: 1 } : { instance_id: 0, value: -1, age: 99 });
+
+    expect(await chain.readCoins([COIN])).toEqual({
+      decimals: 6,
+      coins: [{ disposition: "purse", planks: 500_000n }],
+    });
+    await chain.close();
+  });
+
+  it("reports an inexact denomination as unsupported planks instead of throwing", async () => {
+    const chain = createSettlementChain({
+      rpcUrl: "ws://fake",
+      mnemonic: MNEMONIC,
+      accountPath: ACCOUNT_PATH,
+      coinMaximumAge: 16,
+    });
+    const source = chain.coinAddress(COIN);
+    fakes.setCoinResolver((address) => (address === source ? { instance_id: 0, value: -20, age: 0 } : undefined));
+
+    expect(await chain.readCoins([COIN])).toEqual({
+      decimals: 6,
+      coins: [{ disposition: "source", planks: null, age: 0 }],
+    });
     await chain.close();
   });
 
