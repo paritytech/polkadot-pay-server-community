@@ -7,6 +7,7 @@ import {
   createWsStatementSource,
   PEOPLE_NETWORKS,
   type EngineLogger,
+  type EngineTimings,
   type SettlementChain,
   type StatementSource,
 } from "@parity/polkadot-pay-engine";
@@ -31,6 +32,7 @@ const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "
 const SIMULATED_NETWORK = "simulated";
 // The engine waits for a coin claim that is in flight (up to its 60 second inclusion timeout) before it stops.
 const SHUTDOWN_DEADLINE_MS = 90_000;
+const SIMULATED_TIMINGS: Partial<EngineTimings> = { finalityPollMs: 500 };
 
 const logger: EngineLogger = {
   debug: (fields) => writeLine("debug", fields),
@@ -54,6 +56,7 @@ async function main(): Promise<void> {
     }
     simulated = createSimulatedNetwork({
       includeAfterMs: config.simulation.includeMs,
+      finalizeAfterMs: config.simulation.finalityMs,
       logger,
     });
     networkName = SIMULATED_NETWORK;
@@ -86,6 +89,7 @@ async function main(): Promise<void> {
     statements,
     secrets: createSecretBox(config.masterKey),
     chain,
+    timings: simulated === null ? undefined : SIMULATED_TIMINGS,
     logger,
   });
 

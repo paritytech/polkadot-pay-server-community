@@ -136,6 +136,7 @@ export interface PaymentEngine {
 export interface EngineTimings {
   sweepIntervalMs: number;
   settlementPollMs: number;
+  finalityPollMs: number;
   claimRetryBaseMs: number;
   coinDetectWindowMs: number;
   coinDetectPollMs: number;
