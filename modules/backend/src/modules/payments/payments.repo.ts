@@ -399,13 +399,62 @@ export async function reopenConfirmingPayment(db: Database, paymentId: string, e
   return result.count === 1;
 }
 
-export async function failPaymentSettlement(db: Database, paymentId: string, error: string): Promise<void> {
-  await db.execute(
-    `UPDATE payments SET status = 'failed', settling_since = NULL, completed_at = $3,
-       claim_attempts = claim_attempts + 1, claim_last_error = $2
-     WHERE id = $1 AND status IN ('settling','confirming')`,
+/**
+ * Fails a claiming payment and, in the same statement, releases the coin
+ * reservations it never claimed (every reserved coin that is not a key of
+ * `claim_included_coins`), so the payer can reuse coins left at their source.
+ * Coins recorded as included stay reserved: they now sit in a purse.
+ */
+export async function failPaymentSettlement(db: Database, paymentId: string, error: string): Promise<boolean> {
+  const failed = await db.query<{ id: string }>(
+    `WITH failed AS (
+       UPDATE payments SET status = 'failed', settling_since = NULL, completed_at = $3,
+         claim_attempts = claim_attempts + 1, claim_last_error = $2
+       WHERE id = $1 AND status IN ('settling','confirming')
+       RETURNING id, claim_included_coins
+     ), released AS (
+       DELETE FROM payment_coins AS reservation USING failed
+       WHERE reservation.payment_id = failed.id AND NOT (failed.claim_included_coins ? reservation.coin_address)
+     )
+     SELECT id FROM failed`,
     [paymentId, error, Date.now()],
   );
+  return failed.length === 1;
+}
+
+/**
+ * Reserves coins for a payment: one coin may back only one payment. Inserts
+ * every address (`ON CONFLICT DO NOTHING`, so re-reserving this payment's own
+ * coins is idempotent) and returns the addresses owned by a DIFFERENT payment;
+ * empty means this payment owns them all. A reservation released between our
+ * insert and read (its owner failed) is re-inserted rather than miscounted.
+ */
+export async function reservePaymentCoins(
+  db: Database,
+  paymentId: string,
+  coinAddresses: string[],
+  now: number,
+): Promise<string[]> {
+  if (coinAddresses.length === 0) return [];
+  const addresses = JSON.stringify(coinAddresses);
+  for (let round = 0; ; round++) {
+    await db.execute(
+      `INSERT INTO payment_coins (coin_address, payment_id, created_at)
+       SELECT address, $1, $3 FROM jsonb_array_elements_text($2::text::jsonb) AS requested(address)
+       ON CONFLICT (coin_address) DO NOTHING`,
+      [paymentId, addresses, now],
+    );
+    const owners = await db.query<{ coin_address: string; owner: string | null }>(
+      `SELECT requested.address AS coin_address, reservation.payment_id AS owner
+       FROM jsonb_array_elements_text($1::text::jsonb) AS requested(address)
+       LEFT JOIN payment_coins AS reservation ON reservation.coin_address = requested.address`,
+      [addresses],
+    );
+    if (owners.every((row) => row.owner !== null)) {
+      return owners.filter((row) => row.owner !== paymentId).map((row) => row.coin_address);
+    }
+    if (round >= 2) throw new Error("Coin reservations kept changing while being reserved; will retry");
+  }
 }
 
 /**

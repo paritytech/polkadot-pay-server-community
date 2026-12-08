@@ -18,6 +18,7 @@ const chain = createSettlementChain({
   rpcUrl: config.peopleRpcUrl,
   mnemonic: config.operatorMnemonic,
   accountPath: config.settlement.accountPath,
+  coinMaximumAge: config.network.coinMaximumAge,
 });
 console.log("destinationAddress:", chain.destinationAddress);
 

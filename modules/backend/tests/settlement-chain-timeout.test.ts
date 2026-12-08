@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from "bun:test";
+import { InvalidTxError } from "polkadot-api";
 import type { Observable } from "rxjs";
 import { Subject } from "rxjs";
 
@@ -18,13 +19,20 @@ interface CoinageTx {
 }
 
 interface CoinageApi {
-  query: { Coinage: { CoinsByOwner: { getValue: (address: string, options?: unknown) => Promise<unknown> } } };
+  query: {
+    Coinage: {
+      CoinsByOwner: { getValue: (address: string, options?: unknown) => Promise<unknown> };
+      Instances: { getValue: () => Promise<{ asset_id: number; asset_unit: bigint }> };
+    };
+    Assets: { Metadata: { getValue: () => Promise<{ decimals: number }> } };
+  };
   tx: { Coinage: { transfer: (args: { to: string }) => CoinageTx } };
   constants: { System: { Version: () => Promise<{ spec_version: number; transaction_version: number }> } };
 }
 
 interface Fakes {
   setCoinPresence: (response: unknown) => void;
+  setCoinResolver: (resolve: (address: string) => unknown) => void;
   presenceCalls: () => number;
   lastPresenceOptions: () => unknown;
   resetCallCount: () => void;
@@ -35,6 +43,7 @@ const FAKE_EXTRINSIC = new Uint8Array([0xaa, 0xbb]);
 
 function installFakes(): Fakes {
   let coinExistsResponse: unknown = undefined;
+  let coinResolver: ((address: string) => unknown) | undefined;
   let getValueCallCount = 0;
   let getValueOptions: unknown;
   let subjectResolver: ((subject: Subject<WatchEvent>) => void) | undefined;
@@ -43,13 +52,15 @@ function installFakes(): Fakes {
     query: {
       Coinage: {
         CoinsByOwner: {
-          async getValue(_address: string, options?: unknown): Promise<unknown> {
+          async getValue(address: string, options?: unknown): Promise<unknown> {
             getValueCallCount += 1;
             getValueOptions = options;
-            return coinExistsResponse;
+            return coinResolver ? coinResolver(address) : coinExistsResponse;
           },
         },
+        Instances: { getValue: async () => ({ asset_id: 1, asset_unit: 1_000_000n }) },
       },
+      Assets: { Metadata: { getValue: async () => ({ decimals: 6 }) } },
     },
     tx: {
       Coinage: {
@@ -72,6 +83,9 @@ function installFakes(): Fakes {
     async getFinalizedBlock() {
       return { hash: "0x00" };
     },
+    async getBestBlocks() {
+      return [{ hash: "0x01" }];
+    },
     async getChainSpecData() {
       return { genesisHash: "0x00" };
     },
@@ -89,6 +103,7 @@ function installFakes(): Fakes {
   mock.module("polkadot-api", () => ({
     createClient: () => fakeClient,
     Enum: (name: string) => ({ kind: name }),
+    InvalidTxError,
   }));
 
   mock.module("polkadot-api/ws", () => ({
@@ -97,7 +112,11 @@ function installFakes(): Fakes {
 
   return {
     setCoinPresence(response): void {
+      coinResolver = undefined;
       coinExistsResponse = response;
+    },
+    setCoinResolver(resolve): void {
+      coinResolver = resolve;
     },
     presenceCalls(): number {
       return getValueCallCount;
@@ -147,6 +166,7 @@ async function startTransfer(hooks?: {
     rpcUrl: "ws://fake",
     mnemonic: MNEMONIC,
     accountPath: ACCOUNT_PATH,
+    coinMaximumAge: 16,
     inclusionTimeoutMs: INCLUSION_TIMEOUT_MS,
     buildTransaction: () => FAKE_EXTRINSIC,
   });
@@ -198,12 +218,80 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
     await Promise.resolve();
     expect(fakes.presenceCalls()).toBe(0);
   });
+
+  it.each([
+    [35, "NoCoin"],
+    [36, "CoinTooOld"],
+    [255, "Invalid / Custom"],
+  ])("reports Coinage rejection %i as %s", async (code, name) => {
+    const { result, subject } = await startTransfer();
+
+    subject.error(new InvalidTxError({ type: "Invalid", value: { type: "Custom", value: code } }));
+
+    await expect(result).rejects.toThrow(`coin transfer rejected: ${name} (${code})`);
+  });
+
+  it("reads the source coin's age and value together at the best block", async () => {
+    const chain = createSettlementChain({
+      rpcUrl: "ws://fake",
+      mnemonic: MNEMONIC,
+      accountPath: ACCOUNT_PATH,
+      coinMaximumAge: 16,
+    });
+    const source = chain.coinAddress(COIN);
+    fakes.setCoinResolver((address) => (address === source ? { instance_id: 0, value: -1, age: 16 } : undefined));
+
+    expect(await chain.readCoins([COIN])).toEqual({
+      decimals: 6,
+      coins: [{ disposition: "source", planks: 500_000n, age: 16 }],
+    });
+    expect(fakes.presenceCalls()).toBe(2);
+    expect(fakes.lastPresenceOptions()).toEqual({ at: "0x01" });
+    await chain.close();
+  });
+
+  it("reports the purse holding even when the payer refilled the source address", async () => {
+    const chain = createSettlementChain({
+      rpcUrl: "ws://fake",
+      mnemonic: MNEMONIC,
+      accountPath: ACCOUNT_PATH,
+      coinMaximumAge: 16,
+    });
+    const source = chain.coinAddress(COIN);
+    fakes.setCoinResolver((address) =>
+      address === source ? { instance_id: 0, value: 3, age: 1 } : { instance_id: 0, value: -1, age: 99 });
+
+    expect(await chain.readCoins([COIN])).toEqual({
+      decimals: 6,
+      coins: [{ disposition: "purse", planks: 500_000n }],
+    });
+    await chain.close();
+  });
+
+  it("reports an inexact denomination as unsupported planks instead of throwing", async () => {
+    const chain = createSettlementChain({
+      rpcUrl: "ws://fake",
+      mnemonic: MNEMONIC,
+      accountPath: ACCOUNT_PATH,
+      coinMaximumAge: 16,
+    });
+    const source = chain.coinAddress(COIN);
+    fakes.setCoinResolver((address) => (address === source ? { instance_id: 0, value: -20, age: 0 } : undefined));
+
+    expect(await chain.readCoins([COIN])).toEqual({
+      decimals: 6,
+      coins: [{ disposition: "source", planks: null, age: 0 }],
+    });
+    await chain.close();
+  });
+
   it("queries coin presence at the best block instead of waiting for finality", async () => {
     fakes.setCoinPresence({ owner: "ready" });
     const chain = createSettlementChain({
       rpcUrl: "ws://fake",
       mnemonic: MNEMONIC,
       accountPath: ACCOUNT_PATH,
+      coinMaximumAge: 16,
       inclusionTimeoutMs: INCLUSION_TIMEOUT_MS,
     });
 
@@ -321,7 +409,7 @@ describe("createSettlementChain — inclusion timeout reconciliation", () => {
 });
 
 describe("createSettlementChain — coinFinality", () => {
-  const chain = () => createSettlementChain({ rpcUrl: "ws://fake", mnemonic: MNEMONIC, accountPath: ACCOUNT_PATH });
+  const chain = () => createSettlementChain({ rpcUrl: "ws://fake", mnemonic: MNEMONIC, accountPath: ACCOUNT_PATH, coinMaximumAge: 16 });
 
   it("is final once the purse holds the coin, even if the payer put another coin on the source address", async () => {
     // The fake reports a coin at every address: the purse and the re-filled source.
