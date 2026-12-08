@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // @paritytech
-import { Enum, createClient } from "polkadot-api";
+import { Enum, InvalidTxError, createClient } from "polkadot-api";
 import type { PolkadotClient } from "polkadot-api";
 import { getWsProvider } from "polkadot-api/ws";
 import { sr25519CreateDerive } from "@polkadot-labs/hdkd";
@@ -15,6 +15,72 @@ import { deriveSettlementAddress } from "./settlement.mnemonic";
 import { denominationPlanks } from "./settlement.value";
 
 const log = logger.child({ component: "settlement_chain" });
+
+// CustomInvalidity in paritytech/individuality-community/pallets/coinage/src/lib.rs.
+const COINAGE_INVALIDITY: Partial<Record<number, string>> = {
+  35: "NoCoin",
+  36: "CoinTooOld",
+  37: "SplitIntoNotSorted",
+  38: "SplitExponentTooSmall",
+  39: "InternalError",
+  40: "SplitTooBig",
+  41: "InvalidSplit",
+  42: "EmptySplit",
+  43: "TooManySplits",
+  45: "MemberKeyAlreadyUsed",
+  46: "RecyclerAlreadyUnloaded",
+  47: "DenominationTooBig",
+  48: "DenominationTooSmall",
+  49: "DenominationOutOfBound",
+  50: "NoUnloadingRecycler",
+  51: "InvalidMemberKey",
+  52: "InvalidCall",
+  53: "AddressAlreadyHasCoin",
+  54: "OriginToAsCoinMustBeSigned",
+  55: "InvalidUnloadTokenProof",
+  56: "InvalidUnloadTokenPeriod",
+  57: "UnloadTokenAlreadyConsumed",
+  58: "UnloadTokenCounterOutOfRange",
+  59: "InvalidRecyclerRevision",
+  60: "NoRecycler",
+  61: "TransactionNotLocal",
+  62: "NothingToBuild",
+  63: "SplitExponentTooBig",
+  64: "InvalidUnloadTokenPeriodOrRingIndex",
+  65: "DuplicateDestinationsInSplit",
+  66: "CoinAmountBelowFee",
+  67: "InvalidProofOfOwnership",
+  68: "FeeCoinBelowMinimum",
+  69: "FromOutputFeeNotAllowed",
+  70: "EmptyAliasProofs",
+  71: "InvalidPaidTokenRingRevision",
+  73: "CannotConvertAssetToNative",
+  74: "CoinTemporarilyLocked",
+  75: "InvalidAliasProof",
+  76: "MaxFeeInsufficientForUnload",
+  77: "MaxFeeNotAllowedForPrepaid",
+  78: "LossyDenominationConversion",
+  79: "FirstCallAliasMismatch",
+  80: "InfallibleUnpaidSignedOriginMustBeSigned",
+  81: "InfallibleUnpaidSignedInsufficientBalance",
+  83: "EmptyMixedOutput",
+  84: "EmptyUnpaidLoadBatch",
+  85: "InstanceNotFound",
+  86: "AliasTemporarilyLocked",
+  87: "PotCannotCoverLoadDeposit",
+  88: "LoadDepositOldTierOccupied",
+  89: "EmptyInputs",
+  90: "UnloadedValueBelowFee",
+};
+
+function describeCoinageInvalidity(err: unknown): string | undefined {
+  if (!(err instanceof InvalidTxError)) return;
+  const validity = err.error;
+  if (validity?.type !== "Invalid" || validity.value?.type !== "Custom") return;
+  const code = validity.value.value;
+  if (typeof code !== "number") return;
+  return `coin transfer rejected: ${COINAGE_INVALIDITY[code] ?? "Invalid / Custom"} (${code})`;
+}
 
 const toHex = (bytes: Uint8Array): string => "0x" + Buffer.from(bytes).toString("hex");
 
@@ -96,7 +162,8 @@ export type CoinTransferHooks = {
 
 export type CoinReading =
   | { disposition: "missing" }
-  | { disposition: "source" | "purse"; planks: bigint | null };
+  | { disposition: "source"; planks: bigint | null; age: number }
+  | { disposition: "purse"; planks: bigint | null };
 
 export type CoinSnapshot = {
   /** Same order as the supplied secrets; null planks means an unsupported Coinage instance. */
@@ -104,7 +171,7 @@ export type CoinSnapshot = {
   decimals: number;
 };
 
-type StoredCoin = { instance_id: number; value: number };
+type StoredCoin = { instance_id: number; value: number; age: number };
 type StoredCoinageInstance = { asset_id: unknown; asset_unit: bigint };
 
 /**
@@ -118,11 +185,12 @@ export type CoinFinality = "finalized" | "pending" | "reverted";
 
 export interface SettlementChain {
   readonly destinationAddress: string;
+  readonly coinMaximumAge: number;
   /** The on-chain account a coin secret controls — the `Coinage.CoinsByOwner` key. */
   coinAddress(coinSecret: Uint8Array): string;
   /** True when the coin still exists on-chain (owned, unspent) and can be claimed. */
   coinPresent(coinSecret: Uint8Array): Promise<boolean>;
-  /** Read ownership and value together at one block; count a coin at its source or its purse, never both. */
+  /** Read ownership, value and source age at one block; count a coin at its source or its purse, never both. */
   readCoins(coinSecrets: readonly Uint8Array[], at?: "best" | "finalized"): Promise<CoinSnapshot>;
   /** Whether this coin's claim into its purse is final; see `CoinFinality`. */
   coinFinality(coinSecret: Uint8Array): Promise<CoinFinality>;
@@ -156,6 +224,7 @@ export function createSettlementChain(options: {
   rpcUrl: string;
   mnemonic: string;
   accountPath: string;
+  coinMaximumAge: number;
   /** Coinage instance backing CASH on this network. */
   coinageInstanceId?: number;
   /**
@@ -207,6 +276,7 @@ export function createSettlementChain(options: {
 
   return {
     destinationAddress,
+    coinMaximumAge: options.coinMaximumAge,
     coinAddress(coinSecret) {
       return ss58Address(sr25519.getPublicKey(coinSecretToEd25519Bytes(coinSecret)));
     },
@@ -229,10 +299,8 @@ export function createSettlementChain(options: {
           const source = await Coinage.CoinsByOwner.getValue(ss58Address(publicKey), point) as StoredCoin | undefined;
           const coin = source ?? await Coinage.CoinsByOwner.getValue(purseAccountFor(publicKey), point) as StoredCoin | undefined;
           if (!coin) return { disposition: "missing" };
-          return {
-            disposition: source ? "source" : "purse",
-            planks: coin.instance_id === coinageInstanceId ? denominationPlanks(instance.asset_unit, coin.value) : null,
-          };
+          const planks = coin.instance_id === coinageInstanceId ? denominationPlanks(instance.asset_unit, coin.value) : null;
+          return source ? { disposition: "source", planks, age: source.age } : { disposition: "purse", planks };
         })),
       ]);
       return { coins, decimals: metadata.decimals };
@@ -402,13 +470,17 @@ export function createSettlementChain(options: {
             },
             error: async (err) => {
               if (watchClosed) return;
-              const reason = err instanceof Error ? err.message : String(err);
+              // polkadot-api reports the first failure among the blocks it checks,
+              // including the finalized block. NoCoin can just mean the coin isn't
+              // final yet, so keep the normal retry path.
+              const invalidity = describeCoinageInvalidity(err);
+              const reason = invalidity ?? (err instanceof Error ? err.message : String(err));
               log.error({
                 event: "settlement_coin_transfer_watch_failed",
                 coinAddress,
                 to,
                 included: includedTxHash !== null,
-                err,
+                ...(invalidity === undefined ? { err } : { reason }),
               });
               await dropIncluded(reason);
             },

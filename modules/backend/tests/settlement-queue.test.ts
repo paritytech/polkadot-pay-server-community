@@ -87,6 +87,7 @@ interface FakeChainOptions {
 
 class FakeSettlementChain implements SettlementChain {
   readonly destinationAddress = DESTINATION_ADDRESS;
+  readonly coinMaximumAge = 16;
   readonly received: Uint8Array[] = [];
   callCount = 0;
   inFlight = 0;
@@ -138,8 +139,12 @@ class FakeSettlementChain implements SettlementChain {
   }
 
   async readCoins(secrets: readonly Uint8Array[], at: "best" | "finalized" = "best"): Promise<CoinSnapshot> {
-    const disposition = at === "best" ? "source" : "purse";
-    return { decimals: 6, coins: secrets.map(() => ({ disposition, planks: 20_000_000n })) };
+    return {
+      decimals: 6,
+      coins: secrets.map(() => at === "best"
+        ? { disposition: "source", planks: 20_000_000n, age: 0 }
+        : { disposition: "purse", planks: 20_000_000n }),
+    };
   }
 
   async coinFinality(): Promise<"finalized"> {

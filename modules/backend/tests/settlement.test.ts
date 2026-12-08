@@ -5,6 +5,7 @@ import { DEV_PHRASE } from "@polkadot-labs/hdkd-helpers";
 
 import { seal } from "../src/lib/crypto.ts";
 import type { Database } from "../src/db/client.ts";
+import { NETWORKS } from "../src/lib/networks.ts";
 import { COIN_SECRET_BYTES } from "../src/modules/payments/v1/wire/codec.ts";
 import {
   findPaymentByIdAnyMerchant,
@@ -63,6 +64,7 @@ interface FakeChainOptions {
   includedHoldFor?: (coinSecret: Uint8Array) => Promise<void> | undefined;
   captureHooks?: (hooks: TransferCoinHooks, txHash: string) => void;
   dispositionFor?: (coinSecret: Uint8Array) => "source" | "purse" | "missing";
+  ageFor?: (coinSecret: Uint8Array) => number;
   planksFor?: (coinSecret: Uint8Array, at: "best" | "finalized") => bigint | null;
   dispositionHold?: Promise<void>;
   finalityFor?: (coinSecret: Uint8Array) => CoinFinality;
@@ -70,6 +72,7 @@ interface FakeChainOptions {
 
 class FakeSettlementChain implements SettlementChain {
   readonly destinationAddress = DESTINATION_ADDRESS;
+  readonly coinMaximumAge = NETWORKS["paseo-next-v2"].coinMaximumAge;
   readonly received: Uint8Array[] = [];
   coinPresentCalls = 0;
   coinDispositionCalls = 0;
@@ -187,7 +190,7 @@ class FakeSettlementChain implements SettlementChain {
         const disposition = at === "finalized" ? "purse" : this.options.dispositionFor?.(secret) ?? "source";
         if (disposition === "missing") return { disposition };
         const planks = this.options.planksFor ? this.options.planksFor(secret, at) : 20_000_000n;
-        return { disposition, planks };
+        return disposition === "source" ? { disposition, planks, age: this.options.ageFor?.(secret) ?? 0 } : { disposition, planks };
       }),
     };
   }
@@ -355,6 +358,7 @@ describe("SettlementWorker state machine", () => {
     const payment = await insertCompletedPayment(db, merchant.id, seal(concat(coins)), coins.length, "12.50");
 
     const chain = new FakeSettlementChain({
+      ageFor: () => NETWORKS["paseo-next-v2"].coinMaximumAge - 1,
       respond: (coin) => ({
         status: "transferred",
         txHash: "0x" + Array.from(coin.slice(0, 16)).map((b) => b.toString(16).padStart(2, "0")).join(""),
@@ -375,6 +379,59 @@ describe("SettlementWorker state machine", () => {
       expect(Array.from(chain.received[index])).toEqual(Array.from(coins[index]));
     }
   });
+
+  it("fails immediately without transferring any coins when a source coin reaches the maximum age", async () => {
+    const db = await createTestDatabase("settle_coins_too_old");
+    const { merchant } = await seedMerchantWithKey(db);
+    const coins = [makeCoinSecret(7), makeCoinSecret(11), makeCoinSecret(19), makeCoinSecret(23)];
+    const payment = await insertCompletedPayment(db, merchant.id, seal(concat(coins)), coins.length, "12.50");
+    const maxAge = NETWORKS["paseo-next-v2"].coinMaximumAge;
+    const chain = new FakeSettlementChain({
+      dispositionFor: (coin) => coin[0] === 23 ? "missing" : "source",
+      ageFor: (coin) => coin[0] === 11 ? maxAge : coin[0] === 19 ? maxAge + 1 : maxAge - 1,
+    });
+    const emitted: string[] = [];
+    const worker = createSettlementWorker(db, {
+      queue: inlineQueue(db, chain, 5, async (_id, type) => { emitted.push(type); }),
+      leaseMs: 60_000,
+    });
+
+    await worker.tick();
+    await worker.tick();
+
+    const updated = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(updated?.status).toBe("failed");
+    expect(updated?.claim_attempts).toBe(1);
+    expect(updated?.claim_last_error).toBe(`coins_too_old: coin ages ${maxAge}, ${maxAge + 1} (maximum age ${maxAge})`);
+    expect(emitted).toEqual(["payment.settling", "payment.failed"]);
+    expect(chain.received).toEqual([]);
+    expect(chain.coinDispositionCalls).toBe(1);
+  });
+
+  it("stores a named NoCoin rejection and retries collection", async () => {
+    const db = await createTestDatabase("settle_no_coin_rejection");
+    const { merchant } = await seedMerchantWithKey(db);
+    const payment = await insertCompletedPayment(db, merchant.id, seal(makeCoinSecret(7)), 1, "12.50");
+    let firstSubmission = true;
+    const chain = new FakeSettlementChain({
+      failWithFor: () => {
+        if (!firstSubmission) return;
+        firstSubmission = false;
+        return new Error("coin transfer rejected: NoCoin (35)");
+      },
+    });
+    const worker = createSettlementWorker(db, { queue: inlineQueue(db, chain, 5), leaseMs: 60_000 });
+
+    await worker.tick();
+    const retrying = await findPaymentByIdAnyMerchant(db, payment.id);
+    expect(retrying?.status).toBe("settling");
+    expect(retrying?.claim_attempts).toBe(1);
+    expect(retrying?.claim_last_error).toBe("coin transfer rejected: NoCoin (35)");
+
+    await worker.tick();
+    expect((await findPaymentByIdAnyMerchant(db, payment.id))?.status).toBe("settled");
+  });
+
   it("retries when coins have not yet arrived on chain and only fails after maxAttempts", async () => {
     const db = await createTestDatabase("settle_missing_coins");
     const { merchant } = await seedMerchantWithKey(db);

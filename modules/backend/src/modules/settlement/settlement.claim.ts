@@ -58,9 +58,9 @@ async function emitSettlementEvent(deps: Pick<ClaimDeps, "notify">, paymentId: s
   }
 }
 
-async function failClaim(deps: FinalityDeps, paymentId: string, message: string): Promise<void> {
+async function failClaim(deps: FinalityDeps, paymentId: string, message: string, reason?: string): Promise<void> {
   if (!(await failPaymentSettlement(deps.db, paymentId, message))) return;
-  log.warn({ event: "settlement_claim_failed", paymentId, message });
+  log.warn({ event: "settlement_claim_failed", paymentId, reason, message });
   await emitSettlementEvent(deps, paymentId, "payment.failed");
 }
 
@@ -193,28 +193,50 @@ export async function settlePaymentClaim(deps: ClaimDeps, payment: PaymentRecord
 
     try {
       const detectDeadline = Date.now() + (deps.coinDetectWindowMs ?? 30_000);
-      let snapshot = await chain.readCoins(coins);
-      while (snapshot.coins.some((coin) => coin.disposition === "missing") && Date.now() < detectDeadline) {
-        if (snapshot.coins.some((coin) => coin.disposition !== "missing" && coin.planks === null)) break;
-        await delay(deps.coinDetectPollMs ?? 3_000);
+      let snapshot: CoinSnapshot;
+      while (true) {
         snapshot = await chain.readCoins(coins);
-      }
-      if (snapshot.coins.some((coin) => coin.disposition !== "missing" && coin.planks === null)) {
-        await failClaim(deps, payment.id, "Payment includes funds in an unsupported currency");
-        return;
-      }
-      const missing = coinAddresses.filter((_, index) => snapshot.coins[index]!.disposition === "missing");
-      if (missing.length > 0) {
-        log.warn({
-          event: "settlement_claim_coins_not_detected",
-          paymentId: payment.id,
-          attempt,
-          maxAttempts: deps.maxAttempts,
-          missingCoinAddresses: missing,
-        });
-        throw new Error(
-          `${missing.length} of ${coins.length} coins not yet on chain — the payer's coin transfers may still be in flight; will retry`,
-        );
+        let expiredAges: number[] | undefined;
+        let hasMissing = false;
+        let hasUnsupported = false;
+        for (const coin of snapshot.coins) {
+          if (coin.disposition === "missing") {
+            hasMissing = true;
+            continue;
+          }
+          if (coin.disposition === "source" && coin.age >= chain.coinMaximumAge) {
+            (expiredAges ??= []).push(coin.age);
+          }
+          if (coin.planks === null) hasUnsupported = true;
+        }
+        if (expiredAges) {
+          await failClaim(
+            deps,
+            payment.id,
+            `coins_too_old: coin ages ${expiredAges.join(", ")} (maximum age ${chain.coinMaximumAge})`,
+            "coins_too_old",
+          );
+          return;
+        }
+        if (hasUnsupported) {
+          await failClaim(deps, payment.id, "Payment includes funds in an unsupported currency");
+          return;
+        }
+        if (!hasMissing) break;
+        if (Date.now() >= detectDeadline) {
+          const missing = coinAddresses.filter((_, index) => snapshot.coins[index]!.disposition === "missing");
+          log.warn({
+            event: "settlement_claim_coins_not_detected",
+            paymentId: payment.id,
+            attempt,
+            maxAttempts: deps.maxAttempts,
+            missingCoinAddresses: missing,
+          });
+          throw new Error(
+            `${missing.length} of ${coins.length} coins not yet on chain — the payer's coin transfers may still be in flight; will retry`,
+          );
+        }
+        await delay(deps.coinDetectPollMs ?? 3_000);
       }
       const valuation = checkCoinValue(payment, snapshot);
       if ("error" in valuation) {

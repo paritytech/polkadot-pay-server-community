@@ -26,6 +26,7 @@ const settlementChain = config.operatorMnemonic !== undefined
       rpcUrl: config.peopleRpcUrl,
       mnemonic: config.operatorMnemonic,
       accountPath: config.settlement.accountPath,
+      coinMaximumAge: config.network.coinMaximumAge,
     })
   : null;
 const settlementQueue = settlementChain !== null
