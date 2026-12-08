@@ -89,7 +89,25 @@ describe("sqlite payment store", () => {
 
     expect(contested).toEqual({ heldByOtherPayments: ["coin2"] });
     expect(await store.reserveCoins("alpha", ["coin1", "coin2"])).toEqual({ heldByOtherPayments: [] });
-    expect(await store.reserveCoins("gamma", ["coin3"])).toEqual({ heldByOtherPayments: ["coin3"] });
+  });
+
+  test("reserveCoins is all or nothing: a payment that cannot have every coin reserves none", async () => {
+    await store.reserveCoins("alpha", ["coin1"]);
+
+    expect(await store.reserveCoins("beta", ["coin1", "coin2"])).toEqual({ heldByOtherPayments: ["coin1"] });
+
+    expect(await store.reserveCoins("gamma", ["coin2"])).toEqual({ heldByOtherPayments: [] });
+  });
+
+  test("a payment stored as failed gives back the coins it never claimed in the same commit", async () => {
+    await store.insert(sampleRecord({ id: "alpha", status: "settling" }));
+    await store.reserveCoins("alpha", ["claimed", "unclaimed"]);
+    const record = (await store.get("alpha"))!;
+
+    await store.replaceIfVersion({ ...record, status: "failed", claimTxByCoinAddress: { claimed: "0x01" } }, 0);
+
+    expect(await store.reserveCoins("beta", ["unclaimed"])).toEqual({ heldByOtherPayments: [] });
+    expect(await store.reserveCoins("beta", ["claimed"])).toEqual({ heldByOtherPayments: ["claimed"] });
   });
 
   test("reserveCoins tolerates a repeated address within one call", async () => {
@@ -124,5 +142,47 @@ describe("sqlite payment store", () => {
 
     expect(await store.get("alpha")).toEqual(record);
     expect(await store.reserveCoins("beta", ["coin1"])).toEqual({ heldByOtherPayments: ["coin1"] });
+  });
+
+  test("tells the status listener about a stored status change, with the previous status, inside the transaction", async () => {
+    const seen: { status: string; previous: string; stored: string | undefined }[] = [];
+    store.onStatusChange((record, previous) => {
+      const row = store.database.query<{ status: string }, [string]>("SELECT status FROM payments WHERE id = ?").get(record.id);
+      seen.push({ status: record.status, previous, stored: row?.status });
+    });
+    await store.insert(sampleRecord({ id: "alpha" }));
+    let record = (await store.get("alpha"))!;
+
+    await store.replaceIfVersion({ ...record, status: "received" }, 0);
+    record = (await store.get("alpha"))!;
+    await store.replaceIfVersion({ ...record, lastError: "x" }, 1);
+    await store.replaceIfVersion({ ...record, status: "failed" }, 0);
+
+    expect(seen).toEqual([{ status: "received", previous: "pending", stored: "received" }]);
+  });
+
+  test("a throwing status listener rolls the change back", async () => {
+    store.onStatusChange(() => {
+      throw new Error("outbox full");
+    });
+    await store.insert(sampleRecord({ id: "alpha" }));
+    const record = (await store.get("alpha"))!;
+
+    await expect(store.replaceIfVersion({ ...record, status: "received" }, 0)).rejects.toThrow("outbox full");
+
+    expect(await store.get("alpha")).toEqual(record);
+    store.onStatusChange(() => {});
+    expect(await store.replaceIfVersion({ ...record, status: "canceled" }, 0)).toBe(true);
+  });
+
+  test("remembers the network that owns the file and refuses another", () => {
+    store.assertNetwork("paseo-next-v2");
+    store.assertNetwork("paseo-next-v2");
+    expect(() => store.assertNetwork("simulated")).toThrow(/belongs to network "paseo-next-v2"/);
+
+    store.close();
+    store = createSqliteStore(path);
+    expect(() => store.assertNetwork("simulated")).toThrow(/belongs to network/);
+    store.assertNetwork("paseo-next-v2");
   });
 });

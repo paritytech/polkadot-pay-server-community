@@ -2,8 +2,9 @@
 import { Database } from "bun:sqlite";
 import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createWebhookOutbox, type WebhookOutbox } from "../src/outbox.js";
-import { removeDatabaseFiles, sampleView, temporaryDatabasePath } from "./support.js";
+import { createWebhookOutbox, eventForStatusChange, type WebhookOutbox } from "../src/outbox.js";
+import { createSqliteStore, openDatabase } from "../src/sqlite-store.js";
+import { removeDatabaseFiles, sampleRecord, sampleView, temporaryDatabasePath } from "./support.js";
 
 const SECRET = "whsec_test_secret";
 const BASE_URL = "https://pay.example.test";
@@ -46,22 +47,33 @@ function readDeliveries(path: string) {
 
 describe("webhook outbox", () => {
   let path: string;
-  let outbox: WebhookOutbox | null;
+  let outboxes: WebhookOutbox[];
+  let databases: Database[];
   let receiver: ReturnType<typeof startReceiver>;
 
   const open = (url = receiver.url) => {
-    outbox = createWebhookOutbox({ databasePath: path, url, secret: SECRET, baseUrl: BASE_URL });
+    const database = openDatabase(path);
+    databases.push(database);
+    const outbox = createWebhookOutbox({ database, url, secret: SECRET, baseUrl: BASE_URL });
+    outboxes.push(outbox);
     return outbox;
+  };
+
+  const close = async (outbox: WebhookOutbox) => {
+    await outbox.stop();
+    databases[outboxes.indexOf(outbox)]!.close();
   };
 
   beforeEach(() => {
     path = temporaryDatabasePath();
-    outbox = null;
+    outboxes = [];
+    databases = [];
     receiver = startReceiver([200]);
   });
 
   afterEach(async () => {
-    await outbox?.stop();
+    for (const outbox of outboxes) await outbox.stop();
+    for (const database of databases) database.close();
     await receiver.server.stop(true);
     removeDatabaseFiles(path);
   });
@@ -95,6 +107,42 @@ describe("webhook outbox", () => {
     expect(Math.abs(Number(match![1]) - Date.now() / 1000)).toBeLessThan(10);
   });
 
+  test("counts the successful attempt on the delivered row", async () => {
+    const subject = open();
+    subject.enqueue({ type: "payment.settled", payment: sampleView(), at: Date.now() });
+    await subject.flushDue();
+
+    expect(readDeliveries(path)).toMatchObject([{ attempt_count: 1, last_error: null }]);
+  });
+
+  test("delivers events in the order they were enqueued", async () => {
+    const subject = open();
+    const types = ["payment.received", "payment.settling", "payment.confirming", "payment.settled"] as const;
+    for (const type of types) subject.enqueue({ type, payment: sampleView(), at: 1_700_000_000_000 });
+    await subject.flushDue();
+
+    expect(receiver.received.map(({ body }) => JSON.parse(body).type)).toEqual([...types]);
+  });
+
+  test("stop gives up on a receiver that never answers, leaving the row due for the next start", async () => {
+    const hanging = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Promise<Response>(() => {}) });
+    try {
+      const subject = open(`http://127.0.0.1:${hanging.port}/webhook`);
+      subject.enqueue({ type: "payment.settled", payment: sampleView(), at: Date.now() });
+      const flushing = subject.flushDue();
+      await Bun.sleep(50);
+
+      const started = Date.now();
+      await subject.stop();
+      await flushing;
+
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(readDeliveries(path)).toMatchObject([{ attempt_count: 0, delivered_at: null, failed_at: null, last_error: null }]);
+    } finally {
+      await hanging.stop(true);
+    }
+  });
+
   test("retries after a non-2xx answer, then stops once delivered", async () => {
     receiver.server.stop(true);
     receiver = startReceiver([500, 200]);
@@ -121,11 +169,31 @@ describe("webhook outbox", () => {
     expect(receiver.received).toHaveLength(2);
   });
 
+  test("a redirect is a failed attempt: nothing is re-sent to the target and the row stays undelivered", async () => {
+    const elsewhere = startReceiver([200]);
+    const redirecting = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response(null, { status: 307, headers: { location: elsewhere.url } }),
+    });
+    try {
+      const subject = open(`http://127.0.0.1:${redirecting.port}/webhook`);
+      subject.enqueue({ type: "payment.settled", payment: sampleView(), at: Date.now() });
+      await subject.flushDue();
+
+      expect(elsewhere.received).toHaveLength(0);
+      expect(readDeliveries(path)).toMatchObject([{ attempt_count: 1, delivered_at: null, failed_at: null, last_error: "HTTP 307" }]);
+    } finally {
+      await redirecting.stop(true);
+      await elsewhere.server.stop(true);
+    }
+  });
+
   test("a delivered row is not sent again after reopening the database", async () => {
     const first = open();
     first.enqueue({ type: "payment.settled", payment: sampleView(), at: Date.now() });
     await first.flushDue();
-    await first.stop();
+    await close(first);
     expect(receiver.received).toHaveLength(1);
 
     const second = open();
@@ -138,7 +206,7 @@ describe("webhook outbox", () => {
     const unreachable = open("http://127.0.0.1:1/webhook");
     unreachable.enqueue({ type: "payment.settled", payment: sampleView(), at: Date.now() });
     await unreachable.flushDue();
-    await unreachable.stop();
+    await close(unreachable);
     expect(receiver.received).toHaveLength(0);
     makeDeliveriesDue(path);
 
@@ -164,5 +232,81 @@ describe("webhook outbox", () => {
     expect(receiver.received).toHaveLength(7);
     expect(readDeliveries(path)).toMatchObject([{ attempt_count: 7, delivered_at: null, last_error: "HTTP 503" }]);
     expect(readDeliveries(path)[0]!.failed_at).not.toBeNull();
+  });
+});
+
+describe("webhook rows are written with the status change", () => {
+  let path: string;
+  let store: ReturnType<typeof createSqliteStore>;
+  let outbox: WebhookOutbox;
+
+  beforeEach(() => {
+    path = temporaryDatabasePath();
+    store = createSqliteStore(path);
+    outbox = createWebhookOutbox({ database: store.database, url: "http://127.0.0.1:1/never", secret: SECRET, baseUrl: BASE_URL });
+    store.onStatusChange((record) => {
+      const event = eventForStatusChange(record, 1_700_000_000_000);
+      if (event !== null) outbox.enqueue(event);
+    });
+  });
+
+  afterEach(async () => {
+    await outbox.stop();
+    store.close();
+    removeDatabaseFiles(path);
+  });
+
+  const deliveryTypes = () =>
+    store.database
+      .query<{ payload: string }, []>("SELECT payload FROM webhook_deliveries ORDER BY rowid")
+      .all()
+      .map(({ payload }) => JSON.parse(payload).type);
+
+  test("each stored status change leaves exactly one delivery row, other writes leave none", async () => {
+    await store.insert(sampleRecord({ id: "alpha" }));
+    expect(deliveryTypes()).toEqual([]);
+
+    let record = (await store.get("alpha"))!;
+    expect(await store.replaceIfVersion({ ...record, status: "received" }, 0)).toBe(true);
+    record = (await store.get("alpha"))!;
+    expect(await store.replaceIfVersion({ ...record, claimAttempts: 1 }, 1)).toBe(true);
+    expect(await store.replaceIfVersion({ ...record, status: "settled" }, 0)).toBe(false);
+    record = (await store.get("alpha"))!;
+    expect(await store.replaceIfVersion({ ...record, status: "settling" }, 2)).toBe(true);
+
+    expect(deliveryTypes()).toEqual(["payment.received", "payment.settling"]);
+  });
+
+  test("a failure while writing the delivery row leaves the payment as it was", async () => {
+    await store.insert(sampleRecord({ id: "alpha" }));
+    store.database.run("ALTER TABLE webhook_deliveries RENAME TO webhook_deliveries_moved");
+    const record = (await store.get("alpha"))!;
+
+    await expect(store.replaceIfVersion({ ...record, status: "settled" }, 0)).rejects.toThrow();
+
+    expect(await store.get("alpha")).toEqual(record);
+  });
+});
+
+describe("eventForStatusChange", () => {
+  test.each([
+    ["received", "payment.received"],
+    ["settling", "payment.settling"],
+    ["confirming", "payment.confirming"],
+    ["settled", "payment.settled"],
+    ["failed", "payment.failed"],
+    ["expired", "payment.expired"],
+    ["canceled", "payment.canceled"],
+  ] as const)("a payment stored as %s is announced as %s", (status, type) => {
+    expect(eventForStatusChange(sampleRecord({ id: "p", status }), 42)).toMatchObject({ type, at: 42, payment: { id: "p", status } });
+  });
+
+  test("a pending payment is not announced", () => {
+    expect(eventForStatusChange(sampleRecord({ status: "pending" }), 42)).toBeNull();
+  });
+
+  test("the event never carries the payment's sealed secrets", () => {
+    const event = eventForStatusChange(sampleRecord({ status: "received", privateKeySealed: "sealed-key", coinSecretsSealed: "sealed-coins" }), 42);
+    expect(JSON.stringify(event)).not.toContain("sealed");
   });
 });

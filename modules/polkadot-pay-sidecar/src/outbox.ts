@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import type { Database } from "bun:sqlite";
 import { createHmac, randomBytes } from "node:crypto";
-import type { EngineLogger, PaymentEvent } from "@parity/polkadot-pay-engine";
+import { toPaymentView, type EngineLogger, type PaymentEvent, type PaymentEventType, type PaymentRecord } from "@parity/polkadot-pay-engine";
 import { toPaymentJson } from "./payment-json.js";
-import { openDatabase } from "./sqlite-store.js";
 
 export const RETRY_DELAYS_MS = [0, 30_000, 120_000, 600_000, 3_600_000, 21_600_000, 86_400_000] as const;
 
@@ -12,7 +11,8 @@ const DEFAULT_TIMER_INTERVAL_MS = 5_000;
 const BATCH_SIZE = 20;
 
 export interface WebhookOutboxOptions {
-  databasePath: string;
+  /** The payment store's own connection: a delivery row is written inside the transaction that changes the payment. */
+  database: Database;
   url: string;
   secret: string;
   baseUrl: string;
@@ -21,9 +21,11 @@ export interface WebhookOutboxOptions {
 }
 
 export interface WebhookOutbox {
+  /** Writes the delivery row; call it inside the transaction that stored the change. Sending happens after, in the background. */
   enqueue(event: PaymentEvent): void;
   flushDue(): Promise<void>;
   start(): void;
+  /** Stops sending and waits for the attempt in flight to be abandoned. Does not close the database. */
   stop(): Promise<void>;
 }
 
@@ -49,6 +51,25 @@ const SCHEMA = `
     WHERE delivered_at IS NULL AND failed_at IS NULL;
 `;
 
+const EVENT_FOR_STATUS: Readonly<Partial<Record<PaymentRecord["status"], PaymentEventType>>> = {
+  received: "payment.received",
+  settling: "payment.settling",
+  confirming: "payment.confirming",
+  settled: "payment.settled",
+  failed: "payment.failed",
+  expired: "payment.expired",
+  canceled: "payment.canceled",
+};
+
+/**
+ * The webhook for a stored status change. The engine emits exactly one event per status change and none otherwise, so the
+ * event can be derived from the stored record instead of being handed over after the commit, where a crash would lose it.
+ */
+export function eventForStatusChange(record: PaymentRecord, at: number): PaymentEvent | null {
+  const type = EVENT_FOR_STATUS[record.status];
+  return type === undefined ? null : { type, payment: toPaymentView(record), at };
+}
+
 function newId(prefix: string): string {
   return `${prefix}${randomBytes(16).toString("hex")}`;
 }
@@ -59,8 +80,7 @@ export function signWebhookBody(secret: string, body: string, timestampSeconds: 
 }
 
 export function createWebhookOutbox(options: WebhookOutboxOptions): WebhookOutbox {
-  const { url, secret, baseUrl, logger } = options;
-  const database: Database = openDatabase(options.databasePath);
+  const { url, secret, baseUrl, logger, database } = options;
   database.run(SCHEMA);
 
   const insertDelivery = database.query(
@@ -69,9 +89,11 @@ export function createWebhookOutbox(options: WebhookOutboxOptions): WebhookOutbo
   const selectDue = database.query<DeliveryRow, [number, number]>(
     `SELECT id, event_id, payload, attempt_count FROM webhook_deliveries
      WHERE delivered_at IS NULL AND failed_at IS NULL AND next_attempt_at <= ?
-     ORDER BY next_attempt_at ASC, id ASC LIMIT ?`,
+     ORDER BY next_attempt_at ASC, rowid ASC LIMIT ?`,
   );
-  const markDelivered = database.query("UPDATE webhook_deliveries SET delivered_at = ?, last_error = NULL WHERE id = ?");
+  const markDelivered = database.query(
+    "UPDATE webhook_deliveries SET attempt_count = ?, delivered_at = ?, last_error = NULL WHERE id = ?",
+  );
   const markRetry = database.query(
     "UPDATE webhook_deliveries SET attempt_count = ?, next_attempt_at = ?, last_error = ? WHERE id = ?",
   );
@@ -82,12 +104,14 @@ export function createWebhookOutbox(options: WebhookOutboxOptions): WebhookOutbo
   let timer: ReturnType<typeof setInterval> | null = null;
   let inFlight: Promise<void> | null = null;
   let flushAgain = false;
-  let closed = false;
+  let stopping = false;
+  const shutdown = new AbortController();
 
   async function send(delivery: DeliveryRow): Promise<void> {
     const timestampSeconds = Math.floor(Date.now() / 1000);
+    let response: Response;
     try {
-      const response = await fetch(url, {
+      response = await fetch(url, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -95,17 +119,25 @@ export function createWebhookOutbox(options: WebhookOutboxOptions): WebhookOutbo
           "payment-processor-signature": signWebhookBody(secret, delivery.payload, timestampSeconds),
         },
         body: delivery.payload,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.any([AbortSignal.timeout(REQUEST_TIMEOUT_MS), shutdown.signal]),
+        // A redirect is not an acknowledgement: following it would re-send the signed body to another URL and could
+        // count a login page as "delivered".
+        redirect: "manual",
       });
-      if (response.status >= 200 && response.status < 300) {
-        markDelivered.run(Date.now(), delivery.id);
-        logger?.info({ event: "webhook delivered", eventId: delivery.event_id, attempts: delivery.attempt_count + 1 });
-        return;
-      }
-      recordFailure(delivery, `HTTP ${response.status}`);
     } catch (error) {
+      // Interrupted by shutdown: not the receiver's fault, so the row stays due and goes out again after the restart.
+      if (stopping) return;
       recordFailure(delivery, error instanceof Error ? error.message : String(error));
+      return;
     }
+    void response.body?.cancel();
+    if (response.status >= 200 && response.status < 300) {
+      // Outside the try block: a database error here must not be booked as a failed delivery.
+      markDelivered.run(delivery.attempt_count + 1, Date.now(), delivery.id);
+      logger?.info({ event: "webhook delivered", eventId: delivery.event_id, attempts: delivery.attempt_count + 1 });
+      return;
+    }
+    recordFailure(delivery, `HTTP ${response.status}`);
   }
 
   function recordFailure(delivery: DeliveryRow, reason: string): void {
@@ -122,15 +154,19 @@ export function createWebhookOutbox(options: WebhookOutboxOptions): WebhookOutbo
 
   async function drain(): Promise<void> {
     for (;;) {
+      if (stopping) return;
       flushAgain = false;
       const due = selectDue.all(Date.now(), BATCH_SIZE);
-      for (const delivery of due) await send(delivery);
-      if (due.length === 0 && !flushAgain) return;
+      for (const delivery of due) {
+        if (stopping) return;
+        await send(delivery);
+      }
+      if (due.length < BATCH_SIZE && !flushAgain) return;
     }
   }
 
   function flushDue(): Promise<void> {
-    if (closed) return Promise.resolve();
+    if (stopping) return Promise.resolve();
     if (inFlight) {
       flushAgain = true;
       return inFlight;
@@ -158,23 +194,24 @@ export function createWebhookOutbox(options: WebhookOutboxOptions): WebhookOutbo
         data: { object: toPaymentJson(event.payment, baseUrl) },
       });
       insertDelivery.run(newId("whd_"), eventId, payload, Date.now());
-      flushInBackground();
+      // Not now: the caller is inside the transaction that has not committed yet.
+      setTimeout(flushInBackground, 0);
     },
 
     flushDue,
 
     start() {
-      if (timer) return;
+      if (stopping || timer) return;
       timer = setInterval(flushInBackground, options.timerIntervalMs ?? DEFAULT_TIMER_INTERVAL_MS);
       flushInBackground();
     },
 
     async stop() {
+      stopping = true;
       if (timer) clearInterval(timer);
       timer = null;
+      shutdown.abort();
       await inFlight;
-      closed = true;
-      database.close();
     },
   };
 }

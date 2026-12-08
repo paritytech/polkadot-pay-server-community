@@ -102,8 +102,17 @@ describe("parseConfig", () => {
     ]);
   });
 
-  test.each(["0", "abc", "1.5", "70000"])("rejects PORT %p", (port) => {
+  test.each(["0", "abc", "1.5", "70000", "0x10", "1e3", "-1"])("rejects PORT %p", (port) => {
     expect(problemsOf({ ...minimal, PORT: port })[0]).toContain("PORT must be an integer");
+  });
+
+  test("rejects credentials in BASE_URL and in WEBHOOK_URL, which would be published or silently not sent", () => {
+    expect(problemsOf({ ...minimal, BASE_URL: "https://user:secret@pay.example.test" })).toEqual([
+      "BASE_URL must not contain a user name or password",
+    ]);
+    expect(problemsOf({ ...minimal, WEBHOOK_URL: "https://user:secret@shop.example.test/hook", WEBHOOK_SECRET: "s" })).toEqual([
+      "WEBHOOK_URL must not contain a user name or password",
+    ]);
   });
 
   describe("simulated network", () => {
@@ -129,6 +138,8 @@ describe("parseConfig", () => {
       expect(problemsOf({ ...minimal, SIMULATE_NETWORK: "yes" })).toEqual(['SIMULATE_NETWORK must be 1 or 0, got "yes"']);
       expect(problemsOf({ ...minimal, SIMULATE_INCLUDE_MS: "-1" })).toHaveLength(1);
       expect(problemsOf({ ...minimal, SIMULATE_INCLUDE_MS: "soon" })).toHaveLength(1);
+      expect(problemsOf({ ...minimal, SIMULATE_INCLUDE_MS: "1e3" })).toHaveLength(1);
+      expect(problemsOf({ ...minimal, SIMULATE_INCLUDE_MS: "3000000000" })).toHaveLength(1);
     });
   });
 });

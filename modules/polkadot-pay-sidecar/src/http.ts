@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { AmountError, parseAmount } from "@parity/polkadot-pay";
 import {
   PaymentInputError,
@@ -18,6 +18,8 @@ export interface HttpHandlerOptions {
   engine: PaymentEngine;
   baseUrl: string;
   apiKey: string;
+  /** Keys the payment id derived from an Idempotency-Key; keep it secret, and stable across restarts and API key rotations. */
+  idempotencySecret: Uint8Array;
   chainState: () => string;
   shopName?: string;
   simulation?: SimulationApi;
@@ -39,8 +41,12 @@ class ApiError extends Error {
 }
 
 const MAX_BODY_BYTES = 16_384;
+// What Bun may buffer for a request at all; a body over MAX_BODY_BYTES is refused after this.
+export const MAX_REQUEST_BODY_BYTES = 65_536;
 const MAX_METADATA_BYTES = 4_096;
-const MAX_TEXT_LENGTH = 200;
+// The limits of the Polkadot Pay server API, which the sidecar stands in for.
+const MAX_DISPLAY_NAME_LENGTH = 120;
+const MAX_REFERENCE_LENGTH = 500;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -77,7 +83,7 @@ function digest(value: string): Buffer {
 
 function bearerToken(request: Request): string | null {
   const header = request.headers.get("authorization");
-  const match = header === null ? null : /^Bearer (.+)$/.exec(header);
+  const match = header === null ? null : /^Bearer (.+)$/i.exec(header);
   return match?.[1] ?? null;
 }
 
@@ -89,6 +95,7 @@ function requireApiKey(request: Request, apiKey: string): void {
 }
 
 async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) throw invalidRequest("body_too_large", "Request body is too large.");
   const text = await request.text();
   if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) throw invalidRequest("body_too_large", "Request body is too large.");
   let parsed: unknown;
@@ -103,12 +110,12 @@ async function readJsonObject(request: Request): Promise<Record<string, unknown>
   return parsed as Record<string, unknown>;
 }
 
-function optionalText(body: Record<string, unknown>, field: string): string | undefined {
+function optionalText(body: Record<string, unknown>, field: string, maxLength: number): string | undefined {
   const value = body[field];
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") throw invalidRequest(`invalid_${field}`, `${field} must be a string.`, field);
   const trimmed = value.trim();
-  if (trimmed.length > MAX_TEXT_LENGTH) throw invalidRequest(`invalid_${field}`, `${field} must be at most ${MAX_TEXT_LENGTH} characters.`, field);
+  if (trimmed.length > maxLength) throw invalidRequest(`invalid_${field}`, `${field} must be at most ${maxLength} characters.`, field);
   return trimmed === "" ? undefined : trimmed;
 }
 
@@ -154,26 +161,30 @@ function parseExpiresIn(body: Record<string, unknown>, engine: PaymentEngine): n
   return value as number;
 }
 
-function parseIdempotentId(request: Request): string | undefined {
+/**
+ * The payment id is a function of this value, and the unauthenticated pay page and QR endpoints reveal the payment link
+ * to anyone who knows the id. Keyed with a server secret so an id cannot be computed from a guessable key such as an order number.
+ */
+function parseIdempotentId(request: Request, secret: Uint8Array): string | undefined {
   const key = request.headers.get("idempotency-key");
   if (key === null) return undefined;
   if (key.trim() === "" || key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
     throw invalidRequest("invalid_idempotency_key", `Idempotency-Key must be 1 to ${MAX_IDEMPOTENCY_KEY_LENGTH} characters.`);
   }
-  return createHash("sha256").update(key).digest("hex");
+  return createHmac("sha256", secret).update(key).digest("hex");
 }
 
-async function parseCreateInput(request: Request, engine: PaymentEngine): Promise<CreatePaymentInput> {
+async function parseCreateInput(request: Request, engine: PaymentEngine, idempotencySecret: Uint8Array): Promise<CreatePaymentInput> {
   const body = await readJsonObject(request);
   if (body.currency !== undefined && body.currency !== "CASH") {
     throw invalidRequest("unsupported_currency", "Only CASH currency is supported.", "currency");
   }
   const input: CreatePaymentInput = { amount: parseAmountField(body) };
-  const displayName = optionalText(body, "display_name");
-  const reference = optionalText(body, "reference");
+  const displayName = optionalText(body, "display_name", MAX_DISPLAY_NAME_LENGTH);
+  const reference = optionalText(body, "reference", MAX_REFERENCE_LENGTH);
   const metadata = parseMetadata(body);
   const expiresInSeconds = parseExpiresIn(body, engine);
-  const idempotentId = parseIdempotentId(request);
+  const idempotentId = parseIdempotentId(request, idempotencySecret);
   if (displayName !== undefined) input.displayName = displayName;
   if (reference !== undefined) input.reference = reference;
   if (metadata !== undefined) input.metadata = metadata;
@@ -182,8 +193,10 @@ async function parseCreateInput(request: Request, engine: PaymentEngine): Promis
   return input;
 }
 
-function withCrossOriginReads(path: string, response: Response): Response {
-  if (path.startsWith("/public/") || path.startsWith("/simulate/")) response.headers.set("access-control-allow-origin", "*");
+function withCrossOriginReads(path: string, simulationEnabled: boolean, response: Response): Response {
+  if (path.startsWith("/public/") || (simulationEnabled && path.startsWith("/simulate/"))) {
+    response.headers.set("access-control-allow-origin", "*");
+  }
   return response;
 }
 
@@ -195,7 +208,7 @@ function simulationPreflight(): Response {
 }
 
 export function createHttpHandler(options: HttpHandlerOptions): (request: Request) => Promise<Response> {
-  const { engine, apiKey, chainState, simulation, logger } = options;
+  const { engine, apiKey, idempotencySecret, chainState, simulation, logger } = options;
   const baseUrl = options.baseUrl.replace(/\/+$/, "");
   const shopName = options.shopName ?? "Polkadot Pay";
   const accountCreatedAt = new Date().toISOString();
@@ -209,7 +222,7 @@ export function createHttpHandler(options: HttpHandlerOptions): (request: Reques
   }
 
   async function createPayment(request: Request): Promise<Response> {
-    const input = await parseCreateInput(request, engine);
+    const input = await parseCreateInput(request, engine, idempotencySecret);
     return jsonResponse(paymentJson(await engine.createPayment(input)), 201);
   }
 
@@ -238,7 +251,9 @@ export function createHttpHandler(options: HttpHandlerOptions): (request: Reques
   async function qrSvg(id: string): Promise<Response> {
     const payment = await requirePayment(id);
     const svg = await renderQrSvg(payment.deeplink, { type: "svg" });
-    return new Response(svg, { headers: { "content-type": "image/svg+xml; charset=utf-8" } });
+    return new Response(svg, {
+      headers: { "content-type": "image/svg+xml; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" },
+    });
   }
 
   async function payPage(id: string): Promise<Response> {
@@ -331,5 +346,5 @@ export function createHttpHandler(options: HttpHandlerOptions): (request: Reques
     }
   }
 
-  return async (request) => withCrossOriginReads(new URL(request.url).pathname, await respond(request));
+  return async (request) => withCrossOriginReads(new URL(request.url).pathname, simulation !== undefined, await respond(request));
 }

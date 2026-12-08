@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { beforeEach, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { PaymentInputError, type CreatePaymentInput, type PaymentEngine, type PaymentView } from "@parity/polkadot-pay-engine";
 import { createHttpHandler } from "../src/http.js";
 import { sampleView } from "./support.js";
 
 const API_KEY = "test-api-key";
+const IDEMPOTENCY_SECRET = new TextEncoder().encode("test-idempotency-secret");
 const BASE_URL = "https://pay.example.test";
 
 class FakeEngine implements PaymentEngine {
@@ -76,7 +77,7 @@ describe("http handler", () => {
 
   beforeEach(() => {
     engine = new FakeEngine();
-    handle = createHttpHandler({ engine, baseUrl: `${BASE_URL}/`, apiKey: API_KEY, chainState: () => "connected", shopName: "Corner Cafe" });
+    handle = createHttpHandler({ engine, baseUrl: `${BASE_URL}/`, apiKey: API_KEY, idempotencySecret: IDEMPOTENCY_SECRET, chainState: () => "connected", shopName: "Corner Cafe" });
   });
 
   describe("authentication", () => {
@@ -103,6 +104,11 @@ describe("http handler", () => {
 
     test("accepts the right key", async () => {
       expect((await call("/v1/account")).status).toBe(200);
+    });
+
+    test("accepts the scheme name in any case", async () => {
+      const response = await handle(new Request("http://sidecar.test/v1/account", { headers: { authorization: `bearer ${API_KEY}` } }));
+      expect(response.status).toBe(200);
     });
   });
 
@@ -145,15 +151,22 @@ describe("http handler", () => {
       expect(body.completed_at).toBe("2023-11-14T22:15:00.000Z");
     });
 
-    test("the same Idempotency-Key maps to the same payment id, hashed to an alphanumeric id", async () => {
+    test("the same Idempotency-Key maps to the same payment id, keyed with a server secret so it cannot be computed from the key alone", async () => {
       const first = await (await postPayment({ amount: "5" }, { "idempotency-key": "order #77/retry" })).json();
       const second = await (await postPayment({ amount: "5" }, { "idempotency-key": "order #77/retry" })).json();
       const other = await (await postPayment({ amount: "5" }, { "idempotency-key": "order #78" })).json();
 
-      expect(first.id).toBe(createHash("sha256").update("order #77/retry").digest("hex"));
+      expect(first.id).toBe(createHmac("sha256", IDEMPOTENCY_SECRET).update("order #77/retry").digest("hex"));
+      expect(first.id).not.toBe(createHash("sha256").update("order #77/retry").digest("hex"));
       expect(first.id).toMatch(/^[a-zA-Z0-9]+$/);
       expect(second.id).toBe(first.id);
       expect(other.id).not.toBe(first.id);
+    });
+
+    test("a request body over 16 KB is refused before it is parsed", async () => {
+      const response = await postPayment({ amount: "5", reference: "x".repeat(20_000) });
+      expect(response.status).toBe(400);
+      expect((await response.json()).error.code).toBe("body_too_large");
     });
 
     test("an Idempotency-Key reused with a different amount is a conflict", async () => {

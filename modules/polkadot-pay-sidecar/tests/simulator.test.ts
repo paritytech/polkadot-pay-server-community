@@ -48,6 +48,7 @@ async function startSimulation(options: { simulate?: boolean } = {}) {
     engine,
     baseUrl: BASE_URL,
     apiKey: API_KEY,
+    idempotencySecret: new Uint8Array(32).fill(5),
     chainState: simulated.statements.connectionState,
     simulation: options.simulate === false ? undefined : createSimulationApi(simulated, store),
   });
@@ -174,6 +175,15 @@ describe("simulation routes", () => {
     expect(preflight.status).toBe(204);
     expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
     expect((await call("/healthz")).headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  test("answers no cross-origin headers under /simulate when simulation is off", async () => {
+    const { call } = await startSimulation({ simulate: false });
+
+    const response = await call("/simulate/pending");
+    expect(response.status).toBe(404);
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    expect((await call("/simulate/pay", { method: "OPTIONS" })).status).toBe(404);
   });
 
   test("pages and the QR code can be embedded in an iframe", async () => {
