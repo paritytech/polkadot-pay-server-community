@@ -66,7 +66,7 @@ payments.setHooks({
 
 export const app = createApp({ db, payments, events, getChainState: () => subscriptions.getChainState() });
 await subscriptions.start();
-dispatcher.start();
+await dispatcher.start();
 if (settlementWorker && settlementQueue && settlementChain) {
   settlementQueue.start();
   settlementWorker.start();
@@ -81,7 +81,7 @@ const server = Bun.serve({ port: config.port, fetch: app.fetch });
 async function shutdown(signal: string): Promise<void> {
   log.info({ event: "app_shutdown_started", signal });
   try {
-    dispatcher.stop();
+    await dispatcher.stop();
     sweeper.stop();
     settlementWorker?.stop();
     await settlementQueue?.stop();

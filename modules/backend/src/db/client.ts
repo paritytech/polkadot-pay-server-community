@@ -19,6 +19,8 @@ export interface Database {
   execute(statement: string, parameters?: QueryValue[]): Promise<QueryResult>;
   transaction<T>(run: (transaction: Database) => Promise<T>): Promise<T>;
   close(): Promise<void>;
+  /** Calls `onNotify` for each notification on `channel`; resolves to a function that stops listening. Only on a root connection. */
+  listen(channel: string, onNotify: () => void): Promise<() => Promise<void>>;
 }
 
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
@@ -47,6 +49,12 @@ function createDatabase(sql: ISql, root?: Sql): Database {
 
     async close(): Promise<void> {
       if (root) await root.end({ timeout: 5 });
+    },
+
+    async listen(channel: string, onNotify: () => void): Promise<() => Promise<void>> {
+      if (!root) throw new Error("Listening needs a root connection, not a transaction");
+      const { unlisten } = await root.listen(channel, () => onNotify());
+      return unlisten;
     },
   };
 }
