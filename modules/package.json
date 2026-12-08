@@ -1,5 +1,10 @@
 {
   "name": "polkadot-pay-modules",
   "private": true,
-  "workspaces": ["backend", "polkadot-pay"]
+  "workspaces": [
+    "backend",
+    "polkadot-pay",
+    "polkadot-pay-engine",
+    "polkadot-pay-sidecar"
+  ]
 }

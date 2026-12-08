@@ -1,0 +1,19 @@
+{
+  "name": "@parity/polkadot-pay-sidecar",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Polkadot Pay as a local HTTP service for point-of-sale systems that are not TypeScript (Odoo, pretix): one process, one SQLite file.",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "start": "bun src/main.ts",
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@parity/polkadot-pay": "workspace:*",
+    "@parity/polkadot-pay-engine": "workspace:*",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": { "@types/bun": "^1.3.2", "@types/qrcode": "^1.5.5", "typescript": "^5.9.2" }
+}

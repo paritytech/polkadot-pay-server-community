@@ -14,6 +14,7 @@
         "@noble/curves": "^2.2.0",
         "@noble/hashes": "^2.2.0",
         "@parity/polkadot-pay": "workspace:*",
+        "@parity/polkadot-pay-engine": "workspace:*",
         "@polkadot-api/metadata-builders": "0.14.3",
         "@polkadot-api/substrate-bindings": "0.20.3",
         "@polkadot-labs/hdkd": "^0.0.29",
@@ -47,6 +48,40 @@
       },
       "devDependencies": {
         "@types/bun": "^1.3.2",
+        "typescript": "^5.9.2",
+      },
+    },
+    "polkadot-pay-engine": {
+      "name": "@parity/polkadot-pay-engine",
+      "version": "0.0.1",
+      "dependencies": {
+        "@noble/ciphers": "^2.2.0",
+        "@noble/curves": "^2.2.0",
+        "@noble/hashes": "^2.2.0",
+        "@parity/polkadot-pay": "workspace:*",
+        "@polkadot-api/metadata-builders": "0.14.3",
+        "@polkadot-api/substrate-bindings": "0.20.3",
+        "@polkadot-labs/hdkd": "^0.0.29",
+        "@polkadot-labs/hdkd-helpers": "^0.0.31",
+        "polkadot-api": "^2.2.0",
+        "rxjs": "^7.8.2",
+      },
+      "devDependencies": {
+        "@types/bun": "^1.3.2",
+        "typescript": "^5.9.2",
+      },
+    },
+    "polkadot-pay-sidecar": {
+      "name": "@parity/polkadot-pay-sidecar",
+      "version": "0.0.1",
+      "dependencies": {
+        "@parity/polkadot-pay": "workspace:*",
+        "@parity/polkadot-pay-engine": "workspace:*",
+        "qrcode": "^1.5.4",
+      },
+      "devDependencies": {
+        "@types/bun": "^1.3.2",
+        "@types/qrcode": "^1.5.5",
         "typescript": "^5.9.2",
       },
     },
@@ -145,6 +180,10 @@
     "@parity/payment-processor-api": ["@parity/payment-processor-api@workspace:backend"],
 
     "@parity/polkadot-pay": ["@parity/polkadot-pay@workspace:polkadot-pay"],
+
+    "@parity/polkadot-pay-engine": ["@parity/polkadot-pay-engine@workspace:polkadot-pay-engine"],
+
+    "@parity/polkadot-pay-sidecar": ["@parity/polkadot-pay-sidecar@workspace:polkadot-pay-sidecar"],
 
     "@pinojs/redact": ["@pinojs/redact@0.4.0", "", {}, "sha512-k2ENnmBugE/rzQfEcdWHcCY+/FM3VLzH9cYEsbdsoqrvzAKRhUZeRNhAZvB8OitQJ1TBed3yqWtdjzS6wJKBwg=="],
 
