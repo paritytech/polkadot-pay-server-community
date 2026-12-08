@@ -6,7 +6,6 @@ import {
   createWsStatementSource,
   PEOPLE_NETWORKS,
   type EngineLogger,
-  type EngineTimings,
   type SettlementChain,
   type StatementSource,
 } from "@parity/polkadot-pay-engine";
@@ -23,7 +22,6 @@ function writeLine(level: Level, fields: Record<string, unknown>): void {
 }
 
 const SIMULATED_NETWORK = "simulated";
-const SIMULATED_TIMINGS: Partial<EngineTimings> = { settlementPollMs: 500 };
 
 const logger: EngineLogger = {
   debug: (fields) => writeLine("debug", fields),
@@ -44,7 +42,6 @@ async function main(): Promise<void> {
     if (config.operatorMnemonic !== null) logger.warn({ event: "OPERATOR_MNEMONIC ignored: SIMULATE_NETWORK=1 settles on a simulated chain" });
     simulated = createSimulatedNetwork({
       includeAfterMs: config.simulation.includeMs,
-      finalizeAfterMs: config.simulation.finalityMs,
       logger,
     });
     networkName = SIMULATED_NETWORK;
@@ -76,7 +73,6 @@ async function main(): Promise<void> {
     statements,
     secrets: createSecretBox(config.masterKey),
     chain,
-    timings: simulated === null ? undefined : SIMULATED_TIMINGS,
     logger,
   });
 

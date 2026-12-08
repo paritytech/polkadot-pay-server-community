@@ -62,17 +62,23 @@ The engine is the only writer of its payments and one engine runs per store, so 
 ```
 pending -> received -> settling -> confirming -> settled
    |                      |            |
-   +-> expired/canceled   +-> failed <-+        (confirming may return to settling after a reorg)
+   +-> expired/canceled   +-> failed <-+        (confirming returns to settling if a claim left the best chain)
 ```
 
 - `pending`: the link is shown. The engine listens on the payment's topic.
 - `received`: a cheque opened with the payment's key, its id and amount match, and it carries at least one coin. A cheque that arrives for an expired or canceled payment within 48 hours is still accepted, so a payer who paid late does not lose the coins.
 - `settling`: the engine reserves the coins, reads them on chain once, and fails the payment at once if a coin is held by another payment, malformed, repeated, in another currency, at its maximum age, or if the coins are worth less than the amount. Otherwise it claims each coin into its purse.
-- `confirming`: every claim is in a best block.
-- `settled`: every purse holds its coin at the finalized head and the value still covers the amount. Final.
+- `confirming`: every claim has been seen in a best block. This state normally lasts well under a second.
+- `settled`: at the best block, every purse holds its coin and the value still covers the amount. Final for the engine: the payment is paid and never changes again.
 - `failed`: final. Coins the payment never claimed are released so the payer can use them again.
 
 Events: `payment.received`, `payment.settling`, `payment.confirming`, `payment.settled`, `payment.failed`, `payment.expired`, `payment.canceled`. A point of sale hands over goods on `payment.settled`, and may show progress on the earlier ones.
+
+### Best block, not finality
+
+The engine settles on the best block and does not wait for finality, so a customer at a till waits a few seconds, not half a minute. In one live payment on Paseo Next V2 the claim was in a best block about 5 seconds after the cheque arrived, and final about 26 seconds after that.
+
+The cost: until the claim is final, a chain reorganisation can drop it. The dropped claim is still a valid transaction and can be included again, but the engine does not check that it was. When the chain reports the drop, the engine logs `settlement_claim_dropped_without_replay` and the payment stays `settled`; the engine does not claim the coin again, and a payer who kept the coin secret could move the coin first. Collecting again after a drop is not built.
 
 ## Sidecar
 

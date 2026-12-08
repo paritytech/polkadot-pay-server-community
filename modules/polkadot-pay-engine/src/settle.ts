@@ -142,7 +142,8 @@ async function dropInclusion(ctx: SettlementContext, paymentId: string, address:
     return { ...current, claimTxByCoinAddress, status: "settling", claimAttempts: current.claimAttempts + 1, lastError: reason };
   });
   if (!changed) {
-    ctx.log.error({ event: "settlement_drop_ignored", paymentId, txHash, reason });
+    const current = await ctx.store.get(paymentId);
+    ctx.log.error({ event: "settlement_claim_dropped_without_replay", paymentId, status: current?.status, coinAddress: address, txHash, reason });
     return;
   }
   ctx.log.warn({ event: "settlement_claim_dropped", paymentId, txHash, reason });
@@ -247,7 +248,6 @@ export async function runClaim(ctx: SettlementContext, paymentId: string): Promi
   if (!record) return null;
   try {
     await claimCoins(ctx, record);
-    return null;
   } catch (err) {
     if (err instanceof ClaimAbandoned) return null;
     if (err instanceof SettlementFailure) {
@@ -256,42 +256,43 @@ export async function runClaim(ctx: SettlementContext, paymentId: string): Promi
     }
     return recordClaimError(ctx, paymentId, err);
   }
+  await settleAtBestBlock(ctx, paymentId);
+  return null;
 }
 
-async function reopenReverted(ctx: SettlementContext, paymentId: string, reverted: readonly string[]): Promise<void> {
+async function reopenDroppedClaims(ctx: SettlementContext, paymentId: string, dropped: readonly string[]): Promise<void> {
   const changed = await ctx.transition(paymentId, (current) => {
     if (current.status !== "confirming") return null;
     const claimTxByCoinAddress = { ...current.claimTxByCoinAddress };
-    for (const address of reverted) delete claimTxByCoinAddress[address];
+    for (const address of dropped) delete claimTxByCoinAddress[address];
     return {
       ...current,
       status: "settling",
       claimTxByCoinAddress,
       claimAttempts: current.claimAttempts + 1,
-      lastError: `${reverted.length} claim(s) no longer on chain`,
+      lastError: `${dropped.length} claim(s) no longer on the best chain`,
     };
   });
   if (!changed) return;
-  ctx.log.warn({ event: "settlement_claim_reverted", paymentId, revertedCoinAddresses: reverted });
+  ctx.log.warn({ event: "settlement_claim_dropped_before_settlement", paymentId, droppedCoinAddresses: dropped });
   await ctx.emit("payment.settling", changed.after);
   ctx.requestClaim(paymentId);
 }
 
-export async function confirmFinality(ctx: SettlementContext, paymentId: string): Promise<void> {
+export async function settleAtBestBlock(ctx: SettlementContext, paymentId: string): Promise<void> {
   const record = await ctx.store.get(paymentId);
   if (!record || record.status !== "confirming") return;
   try {
     const payment = loadCoins(ctx, record);
-    const finality = await Promise.all(payment.coins.map((coin) => ctx.chain.coinFinality(coin)));
-    const reverted = payment.addresses.filter((_, index) => finality[index] === "reverted");
-    if (reverted.length > 0) {
-      await reopenReverted(ctx, paymentId, reverted);
+    const snapshot = await ctx.chain.readCoins(payment.coins, "best");
+    if (snapshot.coins.length !== payment.coins.length) {
+      throw new Error(`chain returned ${snapshot.coins.length} coin readings for ${payment.coins.length} coins`);
+    }
+    const notInPurse = payment.addresses.filter((_, index) => snapshot.coins[index]!.disposition !== "purse");
+    if (notInPurse.length > 0) {
+      await reopenDroppedClaims(ctx, paymentId, notInPurse);
       return;
     }
-    if (finality.some((reading) => reading !== "finalized")) return;
-
-    const snapshot = await ctx.chain.readCoins(payment.coins, "finalized");
-    if (snapshot.coins.length !== payment.coins.length || snapshot.coins.some((coin) => coin.disposition !== "purse")) return;
     const shortfall = valueShortfall(record.amount, snapshot);
     if (shortfall) throw new SettlementFailure(shortfall);
     await reserveCoins(ctx, paymentId, payment.addresses);

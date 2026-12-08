@@ -112,22 +112,23 @@ describe("parseConfig", () => {
       expect(parseConfig({ ...minimal, SIMULATE_NETWORK: "0" }).simulation).toBeNull();
     });
 
-    test("SIMULATE_NETWORK=1 enables it with the documented delays", () => {
-      expect(parseConfig({ ...minimal, SIMULATE_NETWORK: "1" }).simulation).toEqual({ includeMs: 2500, finalityMs: 5000 });
+    test("SIMULATE_NETWORK=1 enables it with the documented delay", () => {
+      expect(parseConfig({ ...minimal, SIMULATE_NETWORK: "1" }).simulation).toEqual({ includeMs: 2500 });
     });
 
-    test("reads the delays", () => {
-      const config = parseConfig({ ...minimal, SIMULATE_NETWORK: "1", SIMULATE_INCLUDE_MS: "100", SIMULATE_FINALITY_MS: "0" });
-      expect(config.simulation).toEqual({ includeMs: 100, finalityMs: 0 });
+    test("reads the delay", () => {
+      const config = parseConfig({ ...minimal, SIMULATE_NETWORK: "1", SIMULATE_INCLUDE_MS: "100" });
+      expect(config.simulation).toEqual({ includeMs: 100 });
     });
 
     test("needs no operator mnemonic", () => {
       expect(() => parseConfig({ ...minimal, SIMULATE_NETWORK: "1" })).not.toThrow();
     });
 
-    test("rejects a switch that is not 1 or 0 and delays that are not milliseconds", () => {
+    test("rejects a switch that is not 1 or 0 and a delay that is not milliseconds", () => {
       expect(problemsOf({ ...minimal, SIMULATE_NETWORK: "yes" })).toEqual(['SIMULATE_NETWORK must be 1 or 0, got "yes"']);
-      expect(problemsOf({ ...minimal, SIMULATE_INCLUDE_MS: "-1", SIMULATE_FINALITY_MS: "soon" })).toHaveLength(2);
+      expect(problemsOf({ ...minimal, SIMULATE_INCLUDE_MS: "-1" })).toHaveLength(1);
+      expect(problemsOf({ ...minimal, SIMULATE_INCLUDE_MS: "soon" })).toHaveLength(1);
     });
   });
 });

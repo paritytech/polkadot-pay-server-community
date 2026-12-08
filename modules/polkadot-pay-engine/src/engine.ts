@@ -8,7 +8,7 @@ import { PaymentInputError } from "./errors.js";
 import { idempotentPaymentId, newPaymentId } from "./ids.js";
 import { componentLogger, SILENT_LOGGER } from "./logger.js";
 import { acceptsCheques, findCheque } from "./receive.js";
-import { confirmFinality, runClaim, type SettlementContext } from "./settle.js";
+import { runClaim, settleAtBestBlock, type SettlementContext } from "./settle.js";
 import { transitionPayment, type Decide } from "./transition.js";
 import {
   DEFAULT_EXPIRES_IN_SECONDS,
@@ -247,7 +247,7 @@ export function createPaymentEngine(options: PaymentEngineOptions): PaymentEngin
       if (!jobs.has(record.id) && !retryTimers.has(record.id)) requestClaim(record.id);
     }
     for (const record of await store.listOldestByStatus(["confirming"], SETTLEMENT_POLL_BATCH)) {
-      if (!jobs.has(record.id)) runExclusive(record.id, () => confirmFinality(settlement, record.id));
+      if (!jobs.has(record.id)) runExclusive(record.id, () => settleAtBestBlock(settlement, record.id));
     }
   }
 

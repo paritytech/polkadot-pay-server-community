@@ -11,7 +11,7 @@ export interface SidecarConfig {
   webhook: { url: string; secret: string } | null;
   operatorMnemonic: string | null;
   settlementAccountPath: string;
-  simulation: { includeMs: number; finalityMs: number } | null;
+  simulation: { includeMs: number } | null;
 }
 
 export class ConfigError extends Error {
@@ -26,7 +26,6 @@ type Environment = Readonly<Record<string, string | undefined>>;
 const MASTER_KEY_HEX = /^[0-9a-fA-F]{64}$/;
 const DEFAULT_PORT = 8790;
 const DEFAULT_SIMULATE_INCLUDE_MS = 2_500;
-const DEFAULT_SIMULATE_FINALITY_MS = 5_000;
 
 function present(env: Environment, name: string): string | undefined {
   const value = env[name]?.trim();
@@ -81,7 +80,6 @@ export function parseConfig(env: Environment): SidecarConfig {
   const simulate = present(env, "SIMULATE_NETWORK");
   if (simulate !== undefined && simulate !== "1" && simulate !== "0") problems.push(`SIMULATE_NETWORK must be 1 or 0, got ${JSON.stringify(simulate)}`);
   const includeMs = parseMilliseconds(env, "SIMULATE_INCLUDE_MS", DEFAULT_SIMULATE_INCLUDE_MS, problems);
-  const finalityMs = parseMilliseconds(env, "SIMULATE_FINALITY_MS", DEFAULT_SIMULATE_FINALITY_MS, problems);
 
   if (problems.length > 0) throw new ConfigError(problems);
 
@@ -97,6 +95,6 @@ export function parseConfig(env: Environment): SidecarConfig {
     webhook: validWebhookUrl !== null && webhookSecret !== undefined ? { url: validWebhookUrl, secret: webhookSecret } : null,
     operatorMnemonic: present(env, "OPERATOR_MNEMONIC") ?? null,
     settlementAccountPath: present(env, "SETTLEMENT_ACCOUNT_PATH") ?? "",
-    simulation: simulate === "1" ? { includeMs, finalityMs } : null,
+    simulation: simulate === "1" ? { includeMs } : null,
   };
 }

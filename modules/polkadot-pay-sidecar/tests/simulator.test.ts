@@ -28,7 +28,7 @@ async function waitFor<T>(read: () => Promise<T> | T, done: (value: T) => boolea
 }
 
 async function startSimulation(options: { simulate?: boolean } = {}) {
-  const simulated = createSimulatedNetwork({ includeAfterMs: 20, finalizeAfterMs: 40 });
+  const simulated = createSimulatedNetwork({ includeAfterMs: 20 });
   const store = createMemoryStore();
   const engine = createPaymentEngine({
     network: "simulated",
@@ -68,17 +68,6 @@ describe("simulated network with the real engine", () => {
     const settled = await waitFor(() => engine.getPayment(payment.id), (view) => view?.status === "settled");
     expect(typesFor(events, payment.id)).toEqual(["payment.received", "payment.settling", "payment.confirming", "payment.settled"]);
     expect(settled).toMatchObject({ paidAmount: "4.50", coinCount: 4 });
-  });
-
-  test("confirming lasts until the simulated finality delay has passed", async () => {
-    const { simulated, engine } = await startSimulation();
-    const payment = await engine.createPayment({ amount: "0.05" });
-
-    await simulated.pay(payment.deeplink);
-
-    await waitFor(() => engine.getPayment(payment.id), (view) => view?.status === "confirming");
-    expect((await engine.getPayment(payment.id))?.status).toBe("confirming");
-    await waitFor(() => engine.getPayment(payment.id), (view) => view?.status === "settled");
   });
 
   test("pay rejects links that are not payment links", async () => {
