@@ -9,7 +9,7 @@ import { bytesToNumberLE, numberToBytesLE } from "@noble/curves/utils.js";
 import { concat, of, type Subscription } from "rxjs";
 
 import { logger } from "../../lib/logger";
-import { buildGeneralTransaction } from "./coinage/general-tx";
+import { buildGeneralTransaction, type GeneralTxContext } from "./coinage/general-tx";
 import { blake2_256 } from "./coinage/scale";
 import { deriveSettlementAddress } from "./settlement.mnemonic";
 import { exactDenominationPlanks } from "./settlement.value";
@@ -176,8 +176,7 @@ type StoredCoinageInstance = { asset_id: unknown; asset_unit: bigint };
 
 /**
  * Where a claimed coin stands against finality — the evidence chat transfers use:
- * `finalized` (at the finalized head the coin is gone from its source account and
- * held by our purse), `pending` (our purse holds it at the best head; finality has
+ * `finalized` (at the finalized head the coin is held by our purse), `pending` (our purse holds it at the best head; finality has
  * not caught up), or `reverted` (the best head no longer shows our purse holding
  * it — the claim was dropped and must be replayed).
  */
@@ -238,6 +237,8 @@ export function createSettlementChain(options: {
    * stalls the claim worker forever and freezes every later payment.
    */
   inclusionTimeoutMs?: number;
+  /** Builds the claim extrinsic; tests substitute it to avoid needing real runtime metadata. */
+  buildTransaction?: typeof buildGeneralTransaction;
 }): SettlementChain {
   const inclusionTimeoutMs = options.inclusionTimeoutMs ?? 60_000;
   const coinageInstanceId = options.coinageInstanceId ?? 0;
@@ -260,6 +261,24 @@ export function createSettlementChain(options: {
     }
   };
   const api = () => connection().getUnsafeApi();
+
+  /** The metadata is ~0.5 MB; fetch it once per runtime version rather than for every coin. */
+  let cachedTxContext: GeneralTxContext | null = null;
+  const generalTxContext = async (): Promise<GeneralTxContext> => {
+    const chain = connection();
+    const version = await (api().constants.System.Version() as Promise<{ spec_version: number; transaction_version: number }>);
+    if (cachedTxContext?.specVersion === version.spec_version && cachedTxContext.transactionVersion === version.transaction_version) {
+      return cachedTxContext;
+    }
+    const [block, chainSpec] = await Promise.all([chain.getFinalizedBlock(), chain.getChainSpecData()]);
+    cachedTxContext = {
+      metadata: await chain.getMetadata(block.hash),
+      genesisHash: chainSpec.genesisHash,
+      specVersion: version.spec_version,
+      transactionVersion: version.transaction_version,
+    };
+    return cachedTxContext;
+  };
 
   const coinExists = async (coinAddress: string, at: "best" | "finalized" = "best"): Promise<boolean> => {
     try {
@@ -315,13 +334,10 @@ export function createSettlementChain(options: {
 
     async coinFinality(coinSecret) {
       const coinPublicKey = sr25519.getPublicKey(coinSecretToEd25519Bytes(coinSecret));
-      const source = ss58Address(coinPublicKey);
       const purse = purseAccountFor(coinPublicKey);
-      const [sourceFinalized, purseFinalized] = await Promise.all([
-        coinExists(source, "finalized"),
-        coinExists(purse, "finalized"),
-      ]);
-      if (purseFinalized && !sourceFinalized) return "finalized";
+      // Only the purse counts. The payer knows the source address and can put another coin
+      // on it after the claim, so "source is empty" must not be a condition for settling.
+      if (await coinExists(purse, "finalized")) return "finalized";
       return (await coinExists(purse, "best")) ? "pending" : "reverted";
     },
 
@@ -335,18 +351,8 @@ export function createSettlementChain(options: {
         const tx = api().tx.Coinage.transfer({ to });
         const callBytes = await encodedCallBytes(tx);
         const chain = connection();
-        const [block, chainSpec, version] = await Promise.all([
-          chain.getFinalizedBlock(),
-          chain.getChainSpecData(),
-          api().constants.System.Version() as Promise<{ spec_version: number; transaction_version: number }>,
-        ]);
-        const extrinsic = buildGeneralTransaction(
-          {
-            metadata: await chain.getMetadata(block.hash),
-            genesisHash: chainSpec.genesisHash,
-            specVersion: version.spec_version,
-            transactionVersion: version.transaction_version,
-          },
+        const extrinsic = (options.buildTransaction ?? buildGeneralTransaction)(
+          await generalTxContext(),
           callBytes,
           { publicKey: coinPublicKey, sign: (message) => sr25519.sign(message, ed25519Secret) },
           COINAGE_ORIGIN_EXTENSIONS,
