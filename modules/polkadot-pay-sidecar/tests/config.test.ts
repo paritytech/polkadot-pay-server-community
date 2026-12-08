@@ -105,4 +105,29 @@ describe("parseConfig", () => {
   test.each(["0", "abc", "1.5", "70000"])("rejects PORT %p", (port) => {
     expect(problemsOf({ ...minimal, PORT: port })[0]).toContain("PORT must be an integer");
   });
+
+  describe("simulated network", () => {
+    test("is off by default and when set to 0", () => {
+      expect(parseConfig(minimal).simulation).toBeNull();
+      expect(parseConfig({ ...minimal, SIMULATE_NETWORK: "0" }).simulation).toBeNull();
+    });
+
+    test("SIMULATE_NETWORK=1 enables it with the documented delays", () => {
+      expect(parseConfig({ ...minimal, SIMULATE_NETWORK: "1" }).simulation).toEqual({ includeMs: 2500, finalityMs: 5000 });
+    });
+
+    test("reads the delays", () => {
+      const config = parseConfig({ ...minimal, SIMULATE_NETWORK: "1", SIMULATE_INCLUDE_MS: "100", SIMULATE_FINALITY_MS: "0" });
+      expect(config.simulation).toEqual({ includeMs: 100, finalityMs: 0 });
+    });
+
+    test("needs no operator mnemonic", () => {
+      expect(() => parseConfig({ ...minimal, SIMULATE_NETWORK: "1" })).not.toThrow();
+    });
+
+    test("rejects a switch that is not 1 or 0 and delays that are not milliseconds", () => {
+      expect(problemsOf({ ...minimal, SIMULATE_NETWORK: "yes" })).toEqual(['SIMULATE_NETWORK must be 1 or 0, got "yes"']);
+      expect(problemsOf({ ...minimal, SIMULATE_INCLUDE_MS: "-1", SIMULATE_FINALITY_MS: "soon" })).toHaveLength(2);
+    });
+  });
 });

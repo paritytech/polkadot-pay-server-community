@@ -34,6 +34,9 @@ Docker, from `modules/`: `docker build -f polkadot-pay-sidecar/Dockerfile -t pol
 | `WEBHOOK_SECRET` | unset | Signing secret; needs `WEBHOOK_URL` |
 | `OPERATOR_MNEMONIC` | unset | Enables settlement; unset means receive-only (payments stop at `received`) |
 | `SETTLEMENT_ACCOUNT_PATH` | empty | Derivation path under the mnemonic |
+| `SIMULATE_NETWORK` | unset | `1` runs against a simulated network, see [Simulated network](#simulated-network) |
+| `SIMULATE_INCLUDE_MS` | `2500` | Simulated delay until a coin claim is included |
+| `SIMULATE_FINALITY_MS` | `5000` | Simulated delay from inclusion until the claim is final |
 
 ## API
 
@@ -75,3 +78,30 @@ def verify(secret: str, raw_body: bytes, header: str) -> bool:
 ```
 
 Answer 2xx to acknowledge. Anything else is retried after 30 s, 2 min, 10 min, 1 h, 6 h and 24 h, then dropped. The same event id comes with every retry; deduplicate on it.
+
+## Simulated network
+
+`SIMULATE_NETWORK=1` runs the sidecar without a wallet, a chain connection or money, for demos and integration tests. `OPERATOR_MNEMONIC` and `NETWORK` are not used (a mnemonic that is set is ignored, with a warning). The engine reports its network as `simulated`, `GET /v1/account` shows `settlement_enabled: true`, and startup logs `SIMULATED NETWORK: no real chain, no real money`.
+
+```sh
+export MASTER_KEY=$(openssl rand -hex 32) API_KEY=$(openssl rand -hex 16)
+SIMULATE_NETWORK=1 bun polkadot-pay-sidecar/src/main.ts
+```
+
+Real: the HTTP API, the payment state machine, the cheque and its encryption, the SQLite file, and the signed webhooks.
+
+Simulated: the statement store (cheques are handed to the engine in memory), the coins (random secrets whose made-up values add up to the amount), and the chain (claims are included after `SIMULATE_INCLUDE_MS` and final after `SIMULATE_FINALITY_MS`). Nothing leaves the process and nothing is worth anything.
+
+Extra routes, served only in this mode and open without a key. They also answer cross-origin requests.
+
+| Route | Purpose |
+|---|---|
+| `GET /simulate/app` | A phone-sized page standing in for the payer's Polkadot app: scan, confirm, pay |
+| `GET /simulate/pending` | `{ "payments": [{ "id", "amount", "display_name", "deeplink" }] }`, unpaid payments, newest first |
+| `POST /simulate/pay` | Body `{ "deeplink": "..." }`; answers `202 { "ok": true }` and publishes a real encrypted cheque for that link. `400` for a malformed link, `409` when no payment is waiting for it |
+
+```sh
+curl -s -X POST http://127.0.0.1:8790/simulate/pay -d '{"deeplink": "polkadotapp://pay/cheque?id=...&amount=12.50&key=..."}'
+```
+
+The hosted pay page, its QR code and `/simulate/app` send no `X-Frame-Options` and no `frame-ancestors` policy, so a shop page on another local origin can embed them in an iframe.

@@ -11,6 +11,8 @@ import {
 import { toString as renderQrSvg } from "qrcode";
 import { renderPayPage } from "./pay-page.js";
 import { toPaymentJson } from "./payment-json.js";
+import { renderSimulatorPage } from "./simulator-page.js";
+import { SimulationError, type SimulationApi } from "./simulator.js";
 
 export interface HttpHandlerOptions {
   engine: PaymentEngine;
@@ -18,6 +20,7 @@ export interface HttpHandlerOptions {
   apiKey: string;
   chainState: () => string;
   shopName?: string;
+  simulation?: SimulationApi;
   logger?: EngineLogger;
 }
 
@@ -179,8 +182,20 @@ async function parseCreateInput(request: Request, engine: PaymentEngine): Promis
   return input;
 }
 
+function withCrossOriginReads(path: string, response: Response): Response {
+  if (path.startsWith("/public/") || path.startsWith("/simulate/")) response.headers.set("access-control-allow-origin", "*");
+  return response;
+}
+
+function simulationPreflight(): Response {
+  return new Response(null, {
+    status: 204,
+    headers: { "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-headers": "content-type", "access-control-max-age": "600" },
+  });
+}
+
 export function createHttpHandler(options: HttpHandlerOptions): (request: Request) => Promise<Response> {
-  const { engine, apiKey, chainState, logger } = options;
+  const { engine, apiKey, chainState, simulation, logger } = options;
   const baseUrl = options.baseUrl.replace(/\/+$/, "");
   const shopName = options.shopName ?? "Polkadot Pay";
   const accountCreatedAt = new Date().toISOString();
@@ -240,6 +255,25 @@ export function createHttpHandler(options: HttpHandlerOptions): (request: Reques
     });
   }
 
+  function simulatorApp(): Response {
+    const nonce = randomBytes(16).toString("base64");
+    return new Response(renderSimulatorPage(nonce), {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'`,
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
+
+  async function simulatorPay(request: Request, api: SimulationApi): Promise<Response> {
+    const { deeplink } = await readJsonObject(request);
+    if (typeof deeplink !== "string") throw invalidRequest("invalid_deeplink", "deeplink must be a string.", "deeplink");
+    await api.pay(deeplink);
+    return jsonResponse({ ok: true }, 202);
+  }
+
   async function route(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -252,6 +286,13 @@ export function createHttpHandler(options: HttpHandlerOptions): (request: Reques
       const [, id, resource] = publicMatch as unknown as [string, string, string];
       if (resource === "qr.svg") return qrSvg(decodeId(id));
       return jsonResponse({ status: (await requirePayment(decodeId(id))).status });
+    }
+
+    if (simulation !== undefined && path.startsWith("/simulate/")) {
+      if (method === "OPTIONS") return simulationPreflight();
+      if (method === "GET" && path === "/simulate/app") return simulatorApp();
+      if (method === "GET" && path === "/simulate/pending") return jsonResponse({ payments: await simulation.listPending() });
+      if (method === "POST" && path === "/simulate/pay") return simulatorPay(request, simulation);
     }
 
     const pageMatch = /^\/pay\/([^/]+)$/.exec(path);
@@ -272,11 +313,15 @@ export function createHttpHandler(options: HttpHandlerOptions): (request: Reques
     throw notFound("route_not_found", `No route for ${method} ${path}.`);
   }
 
-  return async (request) => {
+  async function respond(request: Request): Promise<Response> {
     try {
       return await route(request);
     } catch (error) {
       if (error instanceof ApiError) return errorResponse(error);
+      if (error instanceof SimulationError) {
+        const status = error.code === "payment_not_waiting" ? 409 : 400;
+        return errorResponse(new ApiError(status, "invalid_request_error", error.code, error.message, "deeplink"));
+      }
       if (error instanceof PaymentInputError) {
         const status = error.code === "idempotency_conflict" ? 409 : 400;
         return errorResponse(new ApiError(status, "invalid_request_error", error.code, error.message));
@@ -284,5 +329,7 @@ export function createHttpHandler(options: HttpHandlerOptions): (request: Reques
       logger?.error({ event: "request failed", path: new URL(request.url).pathname, error: error instanceof Error ? error.message : String(error) });
       return errorResponse(new ApiError(500, "api_error", "internal_error", "Something went wrong."));
     }
-  };
+  }
+
+  return async (request) => withCrossOriginReads(new URL(request.url).pathname, await respond(request));
 }

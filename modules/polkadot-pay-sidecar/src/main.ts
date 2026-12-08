@@ -6,10 +6,14 @@ import {
   createWsStatementSource,
   PEOPLE_NETWORKS,
   type EngineLogger,
+  type EngineTimings,
+  type SettlementChain,
+  type StatementSource,
 } from "@parity/polkadot-pay-engine";
 import { ConfigError, parseConfig } from "./config.js";
 import { createHttpHandler } from "./http.js";
 import { createWebhookOutbox } from "./outbox.js";
+import { createSimulatedNetwork, createSimulationApi, type SimulatedNetwork } from "./simulator.js";
 import { createSqliteStore } from "./sqlite-store.js";
 
 type Level = "debug" | "info" | "warn" | "error";
@@ -17,6 +21,9 @@ type Level = "debug" | "info" | "warn" | "error";
 function writeLine(level: Level, fields: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ time: new Date().toISOString(), level, ...fields })}\n`);
 }
+
+const SIMULATED_NETWORK = "simulated";
+const SIMULATED_TIMINGS: Partial<EngineTimings> = { settlementPollMs: 500 };
 
 const logger: EngineLogger = {
   debug: (fields) => writeLine("debug", fields),
@@ -28,30 +35,48 @@ const logger: EngineLogger = {
 async function main(): Promise<void> {
   const config = parseConfig(process.env);
 
-  const network = PEOPLE_NETWORKS[config.network];
-  if (network === undefined) {
-    throw new Error(`Unknown NETWORK ${JSON.stringify(config.network)}; known networks: ${Object.keys(PEOPLE_NETWORKS).join(", ")}`);
+  let simulated: SimulatedNetwork | null = null;
+  let networkName = config.network;
+  let statements: StatementSource & { connectionState(): string };
+  let chain: SettlementChain | undefined;
+  if (config.simulation !== null) {
+    logger.warn({ event: "SIMULATED NETWORK: no real chain, no real money" });
+    if (config.operatorMnemonic !== null) logger.warn({ event: "OPERATOR_MNEMONIC ignored: SIMULATE_NETWORK=1 settles on a simulated chain" });
+    simulated = createSimulatedNetwork({
+      includeAfterMs: config.simulation.includeMs,
+      finalizeAfterMs: config.simulation.finalityMs,
+      logger,
+    });
+    networkName = SIMULATED_NETWORK;
+    statements = simulated.statements;
+    chain = simulated.chain;
+  } else {
+    const network = PEOPLE_NETWORKS[config.network];
+    if (network === undefined) {
+      throw new Error(`Unknown NETWORK ${JSON.stringify(config.network)}; known networks: ${Object.keys(PEOPLE_NETWORKS).join(", ")}`);
+    }
+    statements = createWsStatementSource({ url: network.peopleRpcUrl, logger });
+    chain =
+      config.operatorMnemonic === null
+        ? undefined
+        : createSettlementChain({
+            rpcUrl: network.peopleRpcUrl,
+            mnemonic: config.operatorMnemonic,
+            accountPath: config.settlementAccountPath,
+            coinMaximumAge: network.coinMaximumAge,
+            logger,
+          });
   }
 
   const store = createSqliteStore(config.databasePath);
-  const statements = createWsStatementSource({ url: network.peopleRpcUrl, logger });
-  const chain =
-    config.operatorMnemonic === null
-      ? undefined
-      : createSettlementChain({
-          rpcUrl: network.peopleRpcUrl,
-          mnemonic: config.operatorMnemonic,
-          accountPath: config.settlementAccountPath,
-          coinMaximumAge: network.coinMaximumAge,
-          logger,
-        });
 
   const engine = createPaymentEngine({
-    network: config.network,
+    network: networkName,
     store,
     statements,
     secrets: createSecretBox(config.masterKey),
     chain,
+    timings: simulated === null ? undefined : SIMULATED_TIMINGS,
     logger,
   });
 
@@ -79,6 +104,7 @@ async function main(): Promise<void> {
       apiKey: config.apiKey,
       chainState: statements.connectionState,
       shopName: config.shopName,
+      simulation: simulated === null ? undefined : createSimulationApi(simulated, store),
       logger,
     }),
   });
@@ -87,7 +113,7 @@ async function main(): Promise<void> {
     event: "sidecar listening",
     url: `http://${config.host}:${server.port}`,
     baseUrl: config.baseUrl,
-    network: config.network,
+    network: networkName,
     settlementEnabled: chain !== undefined,
     webhooks: outbox !== null,
   });
