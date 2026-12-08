@@ -5,19 +5,20 @@ import html
 import json
 import os
 import pathlib
+import re
 import secrets
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs
 
 SHOP_NAME = "Demo Coffee"
 CURRENCY = "CASH"
 CART_COOKIE = "demo_coffee_cart"
+CART_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,64}")
 WEBHOOK_TOLERANCE_SECONDS = 300
 MAX_BODY_BYTES = 1_000_000
 SIMULATED_BANNER = (
@@ -50,7 +51,10 @@ PRODUCTS = {
     "beans": {"name": "House blend, 250 g", "description": "Whole beans. Brazil and Ethiopia, medium roast.", "cents": 900, "category": "beans", "badge": None},
 }
 
-PRICE_DIVISOR = int(os.environ.get("PRICE_DIVISOR", "1"))
+try:
+    PRICE_DIVISOR = int(os.environ.get("PRICE_DIVISOR", "1"))
+except ValueError:
+    sys.exit("PRICE_DIVISOR must be a whole number, 1 or more.")
 if PRICE_DIVISOR < 1:
     sys.exit("PRICE_DIVISOR must be 1 or more.")
 for product in PRODUCTS.values():
@@ -71,6 +75,10 @@ STEPS = [
 ]
 
 STATUS_RANK = {"awaiting_payment": 0, "received": 1, "collecting": 2, "confirming": 3, "paid": 4}
+
+# The sidecar still accepts a cheque for an expired or canceled payment for 48 hours, so a payer who is late can end up
+# with a settled payment after the shop already gave up on the order.
+LATE_PAYMENT_AFTER = ("payment.expired", "payment.canceled")
 
 EVENT_TO_STATUS = {
     "payment.received": "received",
@@ -357,7 +365,10 @@ class Config:
         missing = [name for name in ("SIDECAR_API_KEY", "WEBHOOK_SECRET") if not os.environ.get(name)]
         if missing:
             sys.exit("Missing required environment variable(s): " + ", ".join(missing) + ". See README.md.")
-        self.port = int(os.environ.get("PORT", "8800"))
+        try:
+            self.port = int(os.environ.get("PORT", "8800"))
+        except ValueError:
+            sys.exit("PORT must be a whole number.")
         self.sidecar_url = os.environ.get("SIDECAR_URL", "http://localhost:8790").rstrip("/")
         self.api_key = os.environ["SIDECAR_API_KEY"]
         self.webhook_secret = os.environ["WEBHOOK_SECRET"]
@@ -371,14 +382,19 @@ class SidecarError(Exception):
 class Store:
     def __init__(self, config):
         self.config = config
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.orders = {}
         self.carts = {}
         self.seen_event_ids = set()
 
     def cart_lines(self, cart_id):
-        cart = self.carts.get(cart_id, {})
-        return [(product_id, quantity) for product_id, quantity in cart.items() if quantity > 0]
+        with self.lock:
+            cart = self.carts.get(cart_id, {})
+            return [(product_id, quantity) for product_id, quantity in cart.items() if quantity > 0]
+
+    def knows_cart(self, cart_id):
+        with self.lock:
+            return cart_id in self.carts
 
     def add_to_cart(self, cart_id, product_id):
         with self.lock:
@@ -387,7 +403,9 @@ class Store:
 
     def remove_from_cart(self, cart_id, product_id):
         with self.lock:
-            cart = self.carts.setdefault(cart_id, {})
+            cart = self.carts.get(cart_id)
+            if cart is None:
+                return
             remaining = cart.get(product_id, 0) - 1
             if remaining > 0:
                 cart[product_id] = remaining
@@ -408,11 +426,13 @@ class Store:
     def create_order(self, cart_id, customer_name=DEFAULT_CUSTOMER_NAME, pickup="asap"):
         with self.lock:
             lines = self.cart_lines(cart_id)
-        if not lines:
-            raise SidecarError("The cart is empty.")
+            if not lines:
+                raise SidecarError("The cart is empty.")
+            # Take the cart now: a second submit of the same cart (double click) must not create a second order.
+            self.carts[cart_id] = {}
         order_lines = self.priced_lines(lines)
         order = {
-            "id": "order-" + secrets.token_hex(3),
+            "id": "order-" + secrets.token_hex(6),
             "customer_name": customer_name,
             "pickup_label": dict(PICKUP_OPTIONS).get(pickup, PICKUP_OPTIONS[0][1]),
             "expires_at": None,
@@ -421,18 +441,25 @@ class Store:
             "status": "awaiting_payment",
             "events": [],
             "failure_reason": None,
+            "failed_by": None,
             "payment_id": None,
             "qr_url": None,
             "deeplink": None,
         }
-        payment = self.create_payment(order)
-        order["payment_id"] = payment["id"]
-        order["qr_url"] = payment["qr"]["svg"]
-        order["deeplink"] = payment["qr"]["deeplink"]
-        order["expires_at"] = payment.get("expires_at")
+        try:
+            payment = self.create_payment(order)
+            order["payment_id"] = payment["id"]
+            order["qr_url"] = payment["qr"]["svg"]
+            order["deeplink"] = payment["qr"]["deeplink"]
+            order["expires_at"] = payment.get("expires_at")
+        except Exception:
+            with self.lock:
+                cart = self.carts.setdefault(cart_id, {})
+                for product_id, quantity in lines:
+                    cart[product_id] = cart.get(product_id, 0) + quantity
+            raise
         with self.lock:
             self.orders[order["id"]] = order
-            self.carts[cart_id] = {}
         return order
 
     def create_payment(self, order):
@@ -472,15 +499,28 @@ class Store:
             order = self.orders.get(reference)
             if order is None:
                 return "unknown reference"
+            # A signed event still has to describe this order's payment and what it costs.
+            if payment.get("id") != order["payment_id"] or payment.get("amount") != format_cents(order["total_cents"]):
+                return "payment does not match the order"
             self.seen_event_ids.add(event_id)
             new_status = EVENT_TO_STATUS.get(event_type)
             if new_status is None:
                 return "ignored type"
             order["events"].append(event_type)
+            if order["status"] == "failed" and new_status != "failed" and order["failed_by"] in LATE_PAYMENT_AFTER:
+                # The payer paid after the shop had given up. Follow the payment again instead of staying failed.
+                order["status"] = new_status
+                order["failure_reason"] = None
+                order["failed_by"] = None
+                return "applied, the payment came back after it expired or was canceled"
             if order["status"] in ("paid", "failed"):
                 return "terminal"
             if new_status == "failed":
+                if event_type in LATE_PAYMENT_AFTER and STATUS_RANK[order["status"]] > STATUS_RANK["awaiting_payment"]:
+                    # A late or retried expired/canceled event must not undo a payment that has already arrived.
+                    return "ignored, the payment is already on its way"
                 order["status"] = "failed"
+                order["failed_by"] = event_type
                 order["failure_reason"] = payment.get("last_error") or FAILURE_REASONS[event_type]
                 return "applied"
             if STATUS_RANK[new_status] > STATUS_RANK[order["status"]]:
@@ -513,14 +553,17 @@ def verify_signature(secret, raw_body, header, now):
         return False
     try:
         parts = dict(item.strip().split("=", 1) for item in header.split(","))
-        timestamp = int(parts["t"])
+        stamp = parts["t"]
         signature = parts["v1"]
     except (ValueError, KeyError):
         return False
-    if abs(now - timestamp) > WEBHOOK_TOLERANCE_SECONDS:
+    # Only the digits the sidecar signs: int() would also take signs, spaces, underscores and non-ASCII digits.
+    if not (stamp.isascii() and stamp.isdigit() and len(stamp) <= 12):
         return False
-    expected = hmac.new(secret.encode(), str(timestamp).encode() + b"." + raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    if abs(int(now) - int(stamp)) > WEBHOOK_TOLERANCE_SECONDS:
+        return False
+    expected = hmac.new(secret.encode(), stamp.encode() + b"." + raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode(), signature.encode("utf-8", "replace"))
 
 
 def escape(value):
@@ -841,21 +884,20 @@ def make_handler(store):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "DemoCoffee"
+        # An idle or stalled connection gives up its thread after this many seconds.
+        timeout = 15
 
         def log_message(self, format, *args):
             print(f"[store] {self.address_string()} {format % args}", flush=True)
 
         def cart_id(self):
-            header = self.headers.get("Cookie")
-            if header:
-                jar = cookies.SimpleCookie()
-                try:
-                    jar.load(header)
-                except cookies.CookieError:
-                    return None
-                morsel = jar.get(CART_COOKIE)
-                if morsel:
-                    return morsel.value
+            # Parsed by hand: on localhost the browser also sends the cookies of every other local app, and
+            # SimpleCookie gives up on the whole header when one of them is not to its liking.
+            for header in self.headers.get_all("Cookie", []):
+                for item in header.split(";"):
+                    name, _, value = item.strip().partition("=")
+                    if name == CART_COOKIE and CART_ID_PATTERN.fullmatch(value):
+                        return value
             return None
 
         def send_body(self, status, content_type, payload, extra_headers=(), cache_control="no-store"):
@@ -882,23 +924,42 @@ def make_handler(store):
                 self.send_header(name, value)
             self.end_headers()
 
+        def request_path(self):
+            # urlparse would read "//host/path" as a host and drop ";params": neither is a path of this shop.
+            target = self.path.split("?", 1)[0]
+            if not target.startswith("/") or target.startswith("//"):
+                return None
+            return target
+
         def read_body(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY_BYTES:
-                raise ValueError("body too large")
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                raise ValueError("invalid or too large body")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY_BYTES:
+                # The body is not read, so the connection cannot be reused for the next request.
+                self.close_connection = True
+                raise ValueError("invalid or too large body")
             return self.rfile.read(length)
 
         def ensure_cart(self):
             cart_id = self.cart_id()
-            if cart_id:
+            # Only a cart this shop handed out is continued; a made-up cookie value gets a new cart.
+            if cart_id and store.knows_cart(cart_id):
                 return cart_id, ()
             cart_id = secrets.token_urlsafe(16)
+            # Add "; Secure" when the shop is served over HTTPS.
             cookie = f"{CART_COOKIE}={cart_id}; Path=/; HttpOnly; SameSite=Lax"
             return cart_id, (("Set-Cookie", cookie),)
 
         def do_GET(self):
-            path = urlparse(self.path).path
-            if path == "/":
+            path = self.request_path()
+            if path is None:
+                self.send_html(404, render_not_found())
+            elif path == "/":
                 cart_id = self.cart_id() or ""
                 self.send_html(200, render_menu(store, cart_id))
             elif path == "/demo":
@@ -952,13 +1013,15 @@ def make_handler(store):
                 self.send_html(200, render_order(order))
 
         def do_POST(self):
-            path = urlparse(self.path).path
+            path = self.request_path()
             try:
                 raw = self.read_body()
             except ValueError:
-                self.send_json(413, {"error": "body too large"})
+                self.send_json(413, {"error": "invalid or too large body"})
                 return
-            if path == "/cart/add":
+            if path is None:
+                self.send_html(404, render_not_found())
+            elif path == "/cart/add":
                 self.post_cart_change(raw, store.add_to_cart)
             elif path == "/cart/remove":
                 self.post_cart_change(raw, store.remove_from_cart)
@@ -983,6 +1046,9 @@ def make_handler(store):
             form = parse_qs(raw.decode("utf-8", "replace"))
             customer_name = form.get("name", [""])[0].strip()[:40] or DEFAULT_CUSTOMER_NAME
             pickup = form.get("pickup", ["asap"])[0]
+            if not store.cart_lines(cart_id or ""):
+                self.redirect("/")
+                return
             try:
                 order = store.create_order(cart_id or "", customer_name, pickup)
             except SidecarError as error:
@@ -1003,7 +1069,8 @@ def make_handler(store):
             except ValueError:
                 self.send_json(400, {"error": "invalid json"})
                 return
-            if not isinstance(event, dict):
+            data = event.get("data") if isinstance(event, dict) else None
+            if not isinstance(data, dict) or not isinstance(data.get("object"), dict) or not isinstance(event.get("id"), str):
                 self.send_json(400, {"error": "invalid event"})
                 return
             outcome = store.apply_webhook(event)
@@ -1019,6 +1086,8 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", config.port), make_handler(store))
     server.daemon_threads = True
     mode = "simulated phone shown in /demo" if config.simulated_app else "real phone expected"
+    if PRICE_DIVISOR > 1:
+        print(f"[store] PRICE_DIVISOR={PRICE_DIVISOR}: every price is divided, for testing only", flush=True)
     print(f"[store] {SHOP_NAME} on http://localhost:{config.port} (sidecar {config.sidecar_url}, {mode})", flush=True)
     try:
         server.serve_forever()

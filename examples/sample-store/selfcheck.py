@@ -4,6 +4,8 @@ import hmac
 import http.cookiejar
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import threading
@@ -76,8 +78,8 @@ def sign(body, timestamp=None):
     return f"t={timestamp},v1={digest}"
 
 
-def event_body(event_id, event_type, reference):
-    payment = {"id": "pay_fake1", "object": "payment", "reference": reference}
+def event_body(event_id, event_type, reference, payment_id="pay_fake1", amount="6.00"):
+    payment = {"id": payment_id, "object": "payment", "reference": reference, "amount": amount}
     event = {"id": event_id, "object": "event", "type": event_type, "created_at": "2026-01-01T00:00:00Z", "data": {"object": payment}}
     return json.dumps(event).encode()
 
@@ -92,6 +94,30 @@ def post_webhook(body, signature):
             return response.status
     except urllib.error.HTTPError as error:
         return error.code
+
+
+def refused_negative_content_length():
+    with socket.create_connection(("127.0.0.1", STORE_PORT), timeout=3) as connection:
+        connection.sendall(b"POST /webhooks/polkadot-pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n{}")
+        try:
+            return connection.recv(64).startswith(b"HTTP/1.1 413")
+        except socket.timeout:
+            return False
+
+
+def raw_request(request):
+    with socket.create_connection(("127.0.0.1", STORE_PORT), timeout=3) as connection:
+        connection.sendall(request)
+        chunks = []
+        while True:
+            chunk = connection.recv(65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+
+
+def raw_request_status(request):
+    return int(raw_request(request).split(b" ")[1])
 
 
 def wait_for_port(url):
@@ -155,7 +181,7 @@ def run_checks():
     status, url, order_page = post_form(opener, "/checkout")
     order_id = url.rsplit("/", 1)[-1]
     check("checkout redirects to order page", status == 200 and "/order/order-" in url)
-    check("order id looks like order-<6 hex>", len(order_id) == 12 and all(char in "0123456789abcdef" for char in order_id[6:]))
+    check("order id looks like order-<12 hex>", len(order_id) == 18 and all(char in "0123456789abcdef" for char in order_id[6:]))
     for step_id in ("step-awaiting", "step-received", "step-collecting", "step-confirming", "step-paid"):
         check(f"order page has {step_id}", f'id="{step_id}"' in order_page)
     qr_url = f"{SIDECAR_URL}/public/payments/pay_fake1/qr.svg"
@@ -186,9 +212,19 @@ def run_checks():
     check("missing signature gets 400", post_webhook(forged, None) == 400)
     check("stale timestamp gets 400", post_webhook(forged, sign(forged, int(time.time()) - 600)) == 400)
     check("signature over different body gets 400", post_webhook(forged, sign(received)) == 400)
+    check("non-ASCII signature gets 400", post_webhook(forged, f"t={int(time.time())},v1=\u00e9") == 400)
+    check("negative Content-Length is refused, not waited on", refused_negative_content_length())
+    check("a huge timestamp gets 400", post_webhook(forged, "t=" + "9" * 400 + ",v1=00") == 400)
+    check("a signed timestamp with a sign or spaces gets 400", post_webhook(forged, sign(forged).replace("t=", "t=+", 1)) == 400)
     check("rejected webhooks change nothing", order_status(opener, order_id)["status"] == "received")
 
-    unknown = event_body("evt_unknown", "payment.settled", "order-ffffff")
+    cheap = event_body("evt_cheap", "payment.settled", order_id, amount="0.01")
+    check("signed event with the wrong amount acknowledged", post_webhook(cheap, sign(cheap)) == 200)
+    elsewhere = event_body("evt_elsewhere", "payment.settled", order_id, payment_id="pay_other")
+    check("signed event for another payment acknowledged", post_webhook(elsewhere, sign(elsewhere)) == 200)
+    check("events that do not match the order change nothing", order_status(opener, order_id)["status"] == "received")
+
+    unknown = event_body("evt_unknown", "payment.settled", "order-ffffffffffff")
     check("unknown reference acknowledged", post_webhook(unknown, sign(unknown)) == 200)
     check("unknown reference changes nothing", order_status(opener, order_id)["status"] == "received")
 
@@ -219,24 +255,59 @@ def run_checks():
     check("paid page says Paid 6.00 CASH", "Paid 6.00 CASH" in paid_page)
     check("paid page hides the QR", qr_url not in paid_page and "Payment QR code" not in paid_page)
 
-    late = event_body("evt_5", "payment.failed", order_id)
-    post_webhook(late, sign(late))
+    after_paid = event_body("evt_5", "payment.failed", order_id)
+    post_webhook(after_paid, sign(after_paid))
     check("never moves backwards from paid", order_status(opener, order_id)["status"] == "paid")
 
     post_form(opener, "/cart/add", {"product": "croissant"})
     _, second_url, _ = post_form(opener, "/checkout")
     second_id = second_url.rsplit("/", 1)[-1]
-    expired = event_body("evt_6", "payment.expired", second_id)
+    expired = event_body("evt_6", "payment.expired", second_id, "pay_fake2", "2.00")
     post_webhook(expired, sign(expired))
     check("expired payment marks order failed", order_status(opener, second_id)["status"] == "failed")
     _, failed_page = fetch(opener, f"/order/{second_id}")
     check("failed page shows order-failed block", 'id="order-failed"' in failed_page and "expired" in failed_page)
+
+    late = event_body("evt_7", "payment.settled", second_id, "pay_fake2", "2.00")
+    check("late settled event acknowledged", post_webhook(late, sign(late)) == 200)
+    check("a payer who paid after the payment expired still gets the order", order_status(opener, second_id)["status"] == "paid")
+    _, late_page = fetch(opener, f"/order/{second_id}")
+    check("late paid page shows order-paid block", 'id="order-paid"' in late_page and 'id="order-failed"' not in late_page)
+
+    post_form(opener, "/cart/add", {"product": "croissant"})
+    orders_before = len(received_requests)
+    submissions = [threading.Thread(target=post_form, args=(opener, "/checkout")) for _ in range(2)]
+    for submission in submissions:
+        submission.start()
+    for submission in submissions:
+        submission.join()
+    check("submitting the same cart twice creates one payment", len(received_requests) == orders_before + 1)
+
+    post_form(opener, "/cart/add", {"product": "croissant"})
+    _, third_url, _ = post_form(opener, "/checkout")
+    third_id = third_url.rsplit("/", 1)[-1]
+    third_received = event_body("evt_8", "payment.received", third_id, "pay_fake4", "2.00")
+    post_webhook(third_received, sign(third_received))
+    stale_expired = event_body("evt_9", "payment.expired", third_id, "pay_fake4", "2.00")
+    post_webhook(stale_expired, sign(stale_expired))
+    check("a late expired event does not undo a payment that has arrived", order_status(opener, third_id)["status"] == "received")
 
     sidecar_failure["enabled"] = True
     post_form(opener, "/cart/add", {"product": "beans"})
     status, _, error_page = post_form(opener, "/checkout")
     check("sidecar error shows its message", status == 502 and "Amount is too large." in error_page and "Traceback" not in error_page)
     sidecar_failure["enabled"] = False
+
+    post_form(opener, "/cart/add", {"product": "espresso"})
+    cart_cookie = next(cookie.value for cookie in jar if cookie.name == "demo_coffee_cart")
+    _, cart_page = fetch(opener, "/")
+    cart_count = re.search(r'<span id="cart-count">(\d+)</span>', cart_page).group(0)
+    request = urllib.request.Request(STORE_URL + "/", headers={"Cookie": f"unrelated[x]=1; demo_coffee_cart={cart_cookie}; path=/x"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        check("the cart survives another app's unusual cookies", cart_count in response.read().decode() and cart_count != '<span id="cart-count">0</span>')
+    fake_cart = raw_request(b"POST /cart/add HTTP/1.1\r\nHost: localhost\r\nCookie: demo_coffee_cart=" + b"A" * 22 + b"\r\nContent-Length: 16\r\nConnection: close\r\n\r\nproduct=espresso")
+    check("a cart id the shop never issued is replaced", b"Set-Cookie: demo_coffee_cart=" in fake_cart)
+    check("//host/path is not a path of this shop", raw_request_status(b"GET //evil.test/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") == 404)
 
     _, demo = fetch(opener, "/demo")
     banner = "Simulated payer and chain. The shop, sidecar API, payment engine, cheque encryption and webhooks are real."

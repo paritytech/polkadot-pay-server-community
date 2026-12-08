@@ -7,7 +7,8 @@ What it shows:
 - The shop creates a payment with `POST /v1/payments` (Bearer API key, `Idempotency-Key` set to the order id, `reference` set to the order id).
 - The customer sees the sidecar's QR code and scans it with the Polkadot App.
 - The order only changes state from signed webhooks (`payment.received`, `payment.settling`, `payment.confirming`, `payment.settled`, `payment.failed`, `payment.expired`, `payment.canceled`). The shop never polls the sidecar. The order page polls the shop's own `/order/<id>/status`.
-- The webhook handler verifies `payment-processor-signature` (HMAC-SHA256 over `<t>.<raw body>`, constant-time comparison, five minute tolerance) and deduplicates on the event id.
+- The webhook handler verifies `payment-processor-signature` (HMAC-SHA256 over `<t>.<raw body>`, constant-time comparison, five minute tolerance), deduplicates on the event id, and checks that the event's payment id and amount are the order's before it believes it.
+- Events can arrive late and out of order, so an order only moves forward. A payment that expired can still be paid for 48 hours: when `payment.received` or `payment.settled` follows `payment.expired`, the shop follows the payment again instead of staying on "failed".
 
 Orders and carts live in memory and are lost on restart. This is a demo, not a production shop.
 
